@@ -1,0 +1,9 @@
+name: elmmesh
+channels:
+  - conda-forge
+dependencies:
+  - python>=3.10
+  - healpy
+  - numpy
+  - matplotlib
+  - pyqt
