@@ -7,3 +7,7 @@ dependencies:
   - numpy
   - matplotlib
   - pyqt
+  - pyshp  # reads the Natural Earth coastline shapefile (provides `shapefile`)
+  - inpoly  # fast point-in-polygon test (dengwirda/inpoly-python) for the land mask
+  - shapely  # buffer individual land rings for the coastal-proximity mask
+  - pyproj  # per-ring Azimuthal Equidistant projection for metric (km) buffers
