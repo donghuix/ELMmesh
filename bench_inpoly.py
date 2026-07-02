@@ -13,7 +13,7 @@ Semantic note: inpoly2 uses a crossing-number (even-odd) rule, so nested rings
 are treated as holes (e.g. the Caspian Sea reads as ocean). The compound Path
 does NOT subtract holes. We therefore also report how many points the two
 methods disagree on, so the speed numbers are not mistaken for identical answers.
-(test.py itself now uses inpoly2 via land_geometry; the matplotlib Path below is
+(test.py itself now uses inpoly2 via rings_to_node_edge; the matplotlib Path below is
 kept here only as the "before" baseline for this comparison.)
 
 Run:  python bench_inpoly.py
@@ -32,7 +32,7 @@ import matplotlib.path as mpath
 
 from inpoly import inpoly2
 # reuse data loaders + the production (node, edge) builder from test.py
-from test import read_land, land_geometry, nside_for_resolution
+from test import read_shp, rings_to_node_edge, nside_for_resolution
 
 
 def land_path(rings):
@@ -83,9 +83,10 @@ def timeit(fn, repeats=3, warmup=True):
 
 def main():
     print("Loading Natural Earth land polygons ...")
-    rings = read_land()
+    rings = read_shp("land")
     path = land_path(rings)                         # matplotlib compound Path (old)
-    node, edge = land_geometry(rings)               # inpoly (node, edge) graph (new)
+    node, edge = rings_to_node_edge(                # inpoly (node, edge) graph (new)
+        np.column_stack([rlon, rlat]) for rlon, rlat in rings)
     print(f"  {len(rings):,} rings  ->  {len(node):,} vertices, "
           f"{len(edge):,} edges\n")
 

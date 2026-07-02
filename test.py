@@ -86,16 +86,6 @@ def download_ne_physical(layer, data_dir=DATA_DIR):
     return shp_path
 
 
-def download_coastline():
-    """Natural Earth 10m coastline (line shapefile) -> path to its `.shp`."""
-    return download_ne_physical("coastline")
-
-
-def download_land():
-    """Natural Earth 10m land (polygon shapefile) -> path to its `.shp`."""
-    return download_ne_physical("land")
-
-
 def nside_for_resolution(target_km, radius_km=R_EARTH_KM):
     """Return the power-of-two Nside whose pixel size is closest to target_km."""
     target_rad = target_km / radius_km
@@ -161,37 +151,15 @@ def draw_boundaries(nside, pixels=None, step=4, jump_factor=10.0, **kwargs):
     ax.plot(x, y, **kwargs)
 
 
-def read_coastline():
-    """Download (if needed) and read Natural Earth coastline polylines.
+def read_polygon_rings(shp_path):
+    """Parse a shapefile into a list of (lon, lat) ring arrays (degrees).
 
-    Wraps download_coastline, then parses the shapefile into a list of
-    (lon, lat) arrays in degrees -- one per polyline part, with lon in
-    [-180, 180] and lat in [-90, 90] -- so the geometry can be used directly
-    (not just drawn). Multi-part shapes are split into separate segments,
-    matching how draw_coastline NaN-separates them.
+    Returns one (lon, lat) array per polygon ring (or polyline part), with lon
+    in [-180, 180] and lat in [-90, 90]. Multi-part shapes (a polygon plus its
+    holes, several disjoint polygons, or a multi-part line) are split into
+    separate rings, matching how rings_to_node_edge and the point-in-polygon
+    land_mask consume them. Backs read_shp.
     """
-    shp_path = download_coastline()
-    sf = shapefile.Reader(shp_path)
-    segments = []
-    for shape in sf.shapes():
-        pts = np.asarray(shape.points, dtype=float)
-        if len(pts) == 0:
-            continue
-        starts = list(shape.parts) + [len(pts)]        # part boundaries
-        for a, b in zip(starts[:-1], starts[1:]):
-            segments.append((pts[a:b, 0], pts[a:b, 1]))
-    return segments
-
-
-def read_land():
-    """Download (if needed) and read Natural Earth land polygon rings.
-
-    Wraps download_land, then parses the polygon shapefile into a list of
-    (lon, lat) arrays in degrees -- one per ring -- so the land geometry can be
-    used directly. Mirrors read_coastline; land_path turns these rings into a
-    matplotlib Path for the point-in-polygon land mask.
-    """
-    shp_path = download_land()
     sf = shapefile.Reader(shp_path)
     rings = []
     for shape in sf.shapes():
@@ -202,6 +170,25 @@ def read_land():
         for a, b in zip(starts[:-1], starts[1:]):
             rings.append((pts[a:b, 0], pts[a:b, 1]))
     return rings
+
+
+def read_shp(layer):
+    """Download (if needed) and read a Natural Earth 10m physical layer.
+
+    `layer` is a Natural Earth layer name, e.g. "coastline" (polylines), "land"
+    or "antarctic_ice_shelves_polys" (polygons). Returns a list of (lon, lat)
+    arrays in degrees via read_polygon_rings -- one per polyline part or polygon
+    ring, with lon in [-180, 180] and lat in [-90, 90] -- so the geometry can be
+    used directly (drawn, or fed to the point-in-polygon land_mask). The parse is
+    identical for line and polygon layers.
+
+      - read_shp("coastline")                    coastline polylines
+      - read_shp("land")                         land polygon rings
+      - read_shp("antarctic_ice_shelves_polys")  floating ice-shelf rings
+        (Ross, Ronne-Filchner, Amery, ...), absent from the 'land' layer;
+        pre-clipped to lon [-180, 180] and spanning only lat [-85, -64].
+    """
+    return read_polygon_rings(download_ne_physical(layer))
 
 
 def rings_to_node_edge(rings):
@@ -242,7 +229,7 @@ def land_mask(nside, rings=None, buffer_km=0.0, nest=False):
     With `buffer_km` falsy (0 or None, the default) a cell is land when its
     *center* falls inside the land polygons, tested with inpoly2 against the
     (node, edge) graph rings_to_node_edge() builds from `rings` (read via
-    read_land() if None). The land polygons are pre-clipped to lon in [-180, 180]
+    read_shp("land") if None). The land polygons are pre-clipped to lon in [-180, 180]
     and Antarctica reaches lat -90, so this planar point-in-polygon test needs no
     special-casing of the antimeridian or the poles. inpoly2 -- a sorted-sweep
     crossing-number algorithm -- is hundreds of times faster than matplotlib's
@@ -250,11 +237,14 @@ def land_mask(nside, rings=None, buffer_km=0.0, nest=False):
     Sea hole as ocean (its crossing-number rule subtracts that nested ring).
 
     With `buffer_km > 0` a cell is land when its center lies within `buffer_km`
-    of any land ring. Each ring (from `rings`, read via read_land() if None) is
-    buffered in its OWN Azimuthal Equidistant CRS (centred on that ring's mean
-    lon/lat, so the distance is truly metric at every vertex with latitude fully
-    accounted for), and the cell centres are projected into that SAME metric CRS
-    and tested with inpoly2; the per-ring booleans are OR-accumulated.
+    of any land ring. Each ring (from `rings`, read via read_shp("land") if None) has
+    its boundary LINE buffered by `buffer_km` in its OWN Azimuthal Equidistant CRS
+    (centred on that ring's mean lon/lat, so the distance is truly metric at every
+    vertex with latitude fully accounted for), and the cell centres are projected
+    into that SAME metric CRS and tested with inpoly2; the per-ring booleans are
+    OR-accumulated. Buffering the boundary line -- not the filled ring -- yields a
+    strip straddling the coast on both sides, so an interior ring (a hole such as
+    the Caspian Sea) contributes only a near-shore strip, not the whole basin.
 
     Working entirely in each ring's local metric space is what keeps the buffered
     path robust: a buffered ring never wraps or folds there, so none of the
@@ -270,7 +260,7 @@ def land_mask(nside, rings=None, buffer_km=0.0, nest=False):
     lon = (lon + 180.0) % 360.0 - 180.0
 
     if rings is None:
-        rings = read_land()
+        rings = read_shp("land")
 
     if not buffer_km:                                  # plain point-in-polygon
         node, edge = rings_to_node_edge(
@@ -298,7 +288,7 @@ def land_mask(nside, rings=None, buffer_km=0.0, nest=False):
             f"+proj=aeqd +lat_0={float(np.mean(rlat))} "
             f"+lon_0={float(np.mean(rlon))} +datum=WGS84 +units=m +no_defs")
         fwd = Transformer.from_crs(wgs84, aeqd, always_xy=True).transform
-        buf_m = transform(fwd, poly).buffer(buffer_km * 1000.0)  # metric buffer
+        buf_m = transform(fwd, poly).boundary.buffer(buffer_km * 1000.0)  # coast strip
         node, edge = rings_to_node_edge(                # exterior + holes of each part
             r.coords
             for part in getattr(buf_m, "geoms", [buf_m])   # Polygon / Multi / Collection
@@ -317,8 +307,8 @@ def draw_coastline(segments=None, jump_factor=10.0, **kwargs):
     """Overlay Natural Earth coastlines on the active healpy projection.
 
     Call *after* hp.mollview / hp.gnomview etc. so the current axes' projector
-    is used. `segments` is a list of (lon, lat) arrays from read_coastline; if
-    None, read_coastline() is called (downloading the data on first use). All
+    is used. `segments` is a list of (lon, lat) arrays from read_shp("coastline");
+    if None, read_shp("coastline") is called (downloading the data on first use). All
     polylines are drawn in a single ax.plot call.
 
     Uses the same trick as draw_boundaries: project lon/lat to map x/y with the
@@ -328,7 +318,7 @@ def draw_coastline(segments=None, jump_factor=10.0, **kwargs):
     median segment).
     """
     if segments is None:
-        segments = read_coastline()
+        segments = read_shp("coastline")
     lons, lats, breaks = [], [], []
     n = 0
     for lon_seg, lat_seg in segments:
@@ -434,7 +424,7 @@ def show_ordering(nside=2):
 
 
 def main():
-    coastline = read_coastline()
+    coastline = read_shp("coastline")
     print(f"Coastline: {len(coastline)} polyline segments\n")
 
     target_km = 50.0
@@ -452,20 +442,35 @@ def main():
     total_area = hp.nside2pixarea(nside) * npix
     print(f"\nSum of pixel areas = {total_area:.6f} sr (4*pi = {4*np.pi:.6f})")
 
-    # --- Land-ocean mask: color each cell by whether its center is on land ---
+    # --- Land + ice-shelf mask: color each cell land / ice shelf / ocean ---
     mask = land_mask(nside)
     print(f"\nLand-ocean mask: {mask.sum()} / {mask.size} cells on land "
           f"({100 * mask.mean():.1f}%)")
-    land = np.where(mask, 1.0, 0.0)
-    hp.mollview(land, title=f"HEALPix land-ocean mask  Nside={nside}  (~100 km)",
+
+    # Antarctic ice shelves are floating ice absent from the land layer; include
+    # cells whose centre falls inside an ice-shelf polygon (same PIP test).
+    ice_rings = read_shp("antarctic_ice_shelves_polys")
+    ice_mask = land_mask(nside, rings=ice_rings)
+    ice_only = ice_mask & ~mask                                 # ice beyond land
+    domain = mask | ice_mask                                    # full model domain
+    print(f"Antarctic ice shelves: {ice_only.sum()} extra cells "
+          f"from {len(ice_rings)} rings")
+    print(f"Domain (land + ice)  : {domain.sum()} / {domain.size} cells "
+          f"({100 * domain.mean():.1f}%)")
+
+    # Value 1.0 = land, 0.5 = ice shelf (lighter green in YlGn), 0.0 = ocean.
+    field = np.where(mask, 1.0, 0.0)
+    field[ice_only] = 0.5
+    hp.mollview(field, title=f"HEALPix land + ice-shelf mask  Nside={nside}",
                 cbar=False, cmap="YlGn", min=0, max=1, bgcolor="white")
     draw_boundaries(nside, step=1, color="k", lw=0.5)            # base ~100 km
     draw_coastline(coastline, color="b", lw=0.5)
+    draw_coastline(ice_rings, color="c", lw=0.5)                 # ice-shelf edges
     print(f"\n mask shape: {mask.shape}, lon shape: {lon.shape}, lat shape: {lat.shape}")
 
     # --- Regional zoom: base mesh over the coastline ---
     center_lon, center_lat = 0.0, 30.0
-    hp.gnomview(land, rot=(center_lon, center_lat), reso=2.0, xsize=800,
+    hp.gnomview(field, rot=(center_lon, center_lat), reso=2.0, xsize=800,
                 title=f"base Nside={nside} (~100 km)",
                 cbar=False, badcolor="white", bgcolor="white")
     draw_boundaries(nside, step=8, color="k", lw=0.4)            # base ~100 km
@@ -482,7 +487,7 @@ def main():
     print(f"\n coastline: {len(coastline)} polyline segments")
 
     # --- All land polygon rings, each outlined in a different color ---
-    land_rings = read_land()
+    land_rings = read_shp("land")
     print(f" land: {len(land_rings)} rings")
 
     # Cells within buf_km of any coast: buffer each ring in its own metric CRS
@@ -492,13 +497,26 @@ def main():
     print(f" cells within {buf_km:.0f} km of a coast: {buf_mask.sum()} "
           f"({100 * buf_mask.mean():.1f}%)")
 
+    # Same buffered test for the ice-shelf rings: cells within buf_km of a shelf
+    # edge. ice_buf_only is what the buffer newly adds beyond the land+ice domain.
+    ice_buf_mask = land_mask(nside, rings=ice_rings, buffer_km=buf_km)
+    ice_buf_only = ice_buf_mask & ~domain
+    print(f" cells within {buf_km:.0f} km of an ice shelf: {ice_buf_mask.sum()} "
+          f"({100 * ice_buf_mask.mean():.1f}%)")
+
     cmap = plt.get_cmap("hsv")
     for i, (rlon, rlat) in enumerate(land_rings):
         plt.plot(rlon, rlat, "-", lw=0.5, color=cmap(i / len(land_rings)))
+    for rlon, rlat in ice_rings:                                # ice-shelf outlines
+        plt.plot(rlon, rlat, "-", lw=0.5, color="c")
     plt.plot(lon[buf_mask & ~mask], lat[buf_mask & ~mask], "o", markersize=1,
              color="red", label=f"cells within {buf_km:.0f} km of coast")
     plt.plot(lon[mask], lat[mask], "o", markersize=1, color="black",
              label="pixel centers on land")
+    plt.plot(lon[ice_only], lat[ice_only], "o", markersize=1, color="deepskyblue",
+             label="ice-shelf cells")
+    plt.plot(lon[ice_buf_only], lat[ice_buf_only], "o", markersize=1, color="orange",
+             label=f"cells within {buf_km:.0f} km of ice shelf")
     plt.xlabel("longitude [deg]")
     plt.ylabel("latitude [deg]")
     plt.title(f"Natural Earth land rings ({len(land_rings)} rings)")
