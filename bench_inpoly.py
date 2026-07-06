@@ -32,7 +32,7 @@ import matplotlib.path as mpath
 
 from inpoly import inpoly2
 # reuse data loaders + the production (node, edge) builder from test.py
-from test import read_shp, rings_to_node_edge, nside_for_resolution
+from test import read_shp, rings_to_node_edge
 
 
 def land_path(rings):

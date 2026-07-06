@@ -1,5 +1,5 @@
 """
-Generate and inspect a global HEALPix mesh at ~100 km base resolution.
+Generate and inspect a global HEALPix mesh with a land / ice-shelf / coast mask.
 
 HEALPix (Hierarchical Equal Area isoLatitude Pixelization) tiles the sphere
 into pixels that all have *exactly* the same area. The mesh is controlled by a
@@ -50,10 +50,8 @@ NE_PHYSICAL_MIRRORS = (
 def download_ne_physical(layer, data_dir=DATA_DIR):
     """Download and unzip a Natural Earth 10m physical layer if missing.
 
-    `layer` is e.g. "coastline" (lines) or "land" (polygons). Returns the path
-    to the extracted `.shp` file. The zip is fetched only when the shapefile is
-    not already present, so repeated calls are cheap; each mirror is tried in
-    order until one succeeds.
+    Returns the path to the extracted `.shp`. Skips the download when the
+    shapefile already exists; otherwise tries each mirror in order.
     """
     name = f"ne_10m_{layer}"
     dest_dir = os.path.join(data_dir, name)
@@ -88,14 +86,13 @@ def download_ne_physical(layer, data_dir=DATA_DIR):
 
 def nside_for_resolution(target_km, radius_km=R_EARTH_KM):
     """Return the power-of-two Nside whose pixel size is closest to target_km."""
-    target_rad = target_km / radius_km
-    # smallest valid nside is 1; grow by powers of two and pick the closest
-    candidates = 2 ** np.arange(0, 20)
+    candidates = 2 ** np.arange(0, 20)                 # Nside 1 .. ~500k
     resol_km = hp.nside2resol(candidates) * radius_km
     return int(candidates[np.argmin(np.abs(resol_km - target_km))])
 
 
 def describe(nside, radius_km=R_EARTH_KM):
+    """Print the mesh's Nside, cell count, pixel size and area; return Npix."""
     npix = hp.nside2npix(nside)
     resol_km = hp.nside2resol(nside) * radius_km
     pix_area_km2 = hp.nside2pixarea(nside) * radius_km**2
@@ -108,22 +105,15 @@ def describe(nside, radius_km=R_EARTH_KM):
 
 
 def draw_boundaries(nside, pixels=None, step=4, jump_factor=10.0, **kwargs):
-    """Overlay HEALPix cell edges on the currently active healpy projection.
+    """Overlay HEALPix cell edges on the active healpy projection.
 
-    Call *after* hp.mollview / hp.gnomview etc. so the current axes' projector
-    is used. `pixels` defaults to EVERY cell on the sphere. `step` sets the
-    number of points sampled along each of the four cell edges.
-
-    healpy's own projplot crashes on NaN, so we cannot NaN-separate polygons in
-    lon/lat. Instead we project the corners to map x/y with the active axes'
-    projector ourselves and put the NaN polygon breaks in *projected* space,
-    where matplotlib's plot handles them fine -- so all ~50k cells draw in one
-    call, in well under a second.
-
-    Cells straddling the +/-180 meridian wrap to the opposite edge of the map in
-    projected space; left alone they draw long lines straight across the figure.
-    We detect those by their abnormal length and break them (segments longer
-    than `jump_factor` x the median segment are cut with a NaN).
+    Call *after* hp.mollview / hp.gnomview so the current axes' projector is
+    used. `pixels` defaults to every cell; `step` is points per cell edge.
+    healpy's projplot crashes on NaN, so we project the corners to map x/y
+    ourselves and put the NaN polygon breaks in *projected* space, drawing all
+    cells in one plot call. Cells straddling the +/-180 meridian wrap to the
+    opposite map edge; those segments are abnormally long (> `jump_factor` x
+    the median) and are cut with a NaN.
     """
     if pixels is None:
         pixels = np.arange(hp.nside2npix(nside))
@@ -154,11 +144,8 @@ def draw_boundaries(nside, pixels=None, step=4, jump_factor=10.0, **kwargs):
 def read_polygon_rings(shp_path):
     """Parse a shapefile into a list of (lon, lat) ring arrays (degrees).
 
-    Returns one (lon, lat) array per polygon ring (or polyline part), with lon
-    in [-180, 180] and lat in [-90, 90]. Multi-part shapes (a polygon plus its
-    holes, several disjoint polygons, or a multi-part line) are split into
-    separate rings, matching how rings_to_node_edge and the point-in-polygon
-    land_mask consume them. Backs read_shp.
+    One array per polygon ring or polyline part, lon in [-180, 180]; multi-part
+    shapes (e.g. a polygon plus its holes) are split into separate rings.
     """
     sf = shapefile.Reader(shp_path)
     rings = []
@@ -175,18 +162,10 @@ def read_polygon_rings(shp_path):
 def read_shp(layer):
     """Download (if needed) and read a Natural Earth 10m physical layer.
 
-    `layer` is a Natural Earth layer name, e.g. "coastline" (polylines), "land"
-    or "antarctic_ice_shelves_polys" (polygons). Returns a list of (lon, lat)
-    arrays in degrees via read_polygon_rings -- one per polyline part or polygon
-    ring, with lon in [-180, 180] and lat in [-90, 90] -- so the geometry can be
-    used directly (drawn, or fed to the point-in-polygon land_mask). The parse is
-    identical for line and polygon layers.
-
-      - read_shp("coastline")                    coastline polylines
-      - read_shp("land")                         land polygon rings
-      - read_shp("antarctic_ice_shelves_polys")  floating ice-shelf rings
-        (Ross, Ronne-Filchner, Amery, ...), absent from the 'land' layer;
-        pre-clipped to lon [-180, 180] and spanning only lat [-85, -64].
+    `layer` is e.g. "coastline" (polylines), "land" (polygon rings), or
+    "antarctic_ice_shelves_polys" (the floating ice shelves absent from the
+    'land' layer). Returns a list of (lon, lat) arrays in degrees, one per
+    polyline part or polygon ring, ready to draw or to feed to land_mask.
     """
     return read_polygon_rings(download_ne_physical(layer))
 
@@ -194,15 +173,11 @@ def read_shp(layer):
 def rings_to_node_edge(rings):
     """Build inpoly2's (node, edge) graph from an iterable of (N, 2) ring vertices.
 
-    Every ring is stacked into one (M, 2) `node` array of vertices plus a (P, 2)
-    `edge` array of i->i+1 index pairs wrapping each ring closed back to its first
-    vertex, offset so each ring's edges point at its own vertices. A repeated
-    closing vertex (both shapefile and shapely rings carry one) is dropped so the
-    closing edge is not degenerate, and rings with < 3 distinct vertices are
-    skipped. Merging every ring into one graph lets inpoly2's crossing-number rule
-    subtract nested holes in a single call. Callers feed it either raw lon/lat
-    land rings (the plain land_mask path) or the rings of a shapely buffered
-    polygon (the buffered path); `ring` may be any (N, 2) array-like of vertices.
+    Stacks all vertices into one (M, 2) `node` array plus (P, 2) i->i+1 `edge`
+    pairs wrapping each ring closed. A repeated closing vertex (shapefile and
+    shapely rings carry one) is dropped, and rings with < 3 distinct vertices
+    are skipped. Merging every ring into one graph lets inpoly2's even-odd
+    rule subtract nested holes in a single call.
     """
     nodes, edges, offset = [], [], 0
     for ring in rings:
@@ -223,37 +198,25 @@ def land_mask(nside, rings=None, buffer_km=0.0, nest=False):
     """Binary land/ocean mask for every HEALPix cell at `nside`.
 
     Returns a boolean array of length Npix: True where the cell counts as land.
-    Pixel-center longitudes from healpy are in [0, 360); we wrap them to
-    [-180, 180] to match the land polygons before the point-in-polygon test.
+    `rings` defaults to read_shp("land"); healpy's [0, 360) center longitudes
+    are wrapped to [-180, 180] to match the polygons first.
 
-    With `buffer_km` falsy (0 or None, the default) a cell is land when its
-    *center* falls inside the land polygons, tested with inpoly2 against the
-    (node, edge) graph rings_to_node_edge() builds from `rings` (read via
-    read_shp("land") if None). The land polygons are pre-clipped to lon in [-180, 180]
-    and Antarctica reaches lat -90, so this planar point-in-polygon test needs no
-    special-casing of the antimeridian or the poles. inpoly2 -- a sorted-sweep
-    crossing-number algorithm -- is hundreds of times faster than matplotlib's
-    Path.contains_points on a ~100 km mesh, and correctly excludes the Caspian
-    Sea hole as ocean (its crossing-number rule subtracts that nested ring).
+    With `buffer_km` falsy (default), a cell is land when its *center* falls
+    inside the rings, tested with inpoly2 (a sorted-sweep even-odd algorithm,
+    ~100x faster than matplotlib's contains_points) against one merged
+    (node, edge) graph -- so nested holes like the Caspian Sea read as ocean.
+    The rings are pre-clipped to lon [-180, 180], so no antimeridian or pole
+    special-casing is needed in this planar test.
 
-    With `buffer_km > 0` a cell is land when its center lies within `buffer_km`
-    of any land ring. Each ring (from `rings`, read via read_shp("land") if None) has
-    its boundary LINE buffered by `buffer_km` in its OWN Azimuthal Equidistant CRS
-    (centred on that ring's mean lon/lat, so the distance is truly metric at every
-    vertex with latitude fully accounted for), and the cell centres are projected
-    into that SAME metric CRS and tested with inpoly2; the per-ring booleans are
-    OR-accumulated. Buffering the boundary line -- not the filled ring -- yields a
-    strip straddling the coast on both sides, so an interior ring (a hole such as
-    the Caspian Sea) contributes only a near-shore strip, not the whole basin.
-
-    Working entirely in each ring's local metric space is what keeps the buffered
-    path robust: a buffered ring never wraps or folds there, so none of the
-    antimeridian / pole singularities of the flat lon/lat plane arise (those
-    otherwise forge spurious globe-spanning edges that flag open ocean, and
-    invert Antarctica). OR-ing per-ring tests -- rather than merging rings into
-    one graph -- also sidesteps inpoly2's even-odd cancellation where buffers
-    overlap. A lon/lat bounding-box prefilter (expanded by the buffer) keeps each
-    inpoly2 call cheap by testing only the cells that could possibly be inside.
+    With `buffer_km > 0`, a cell is land when its center lies within that
+    distance of any ring. Each ring's boundary LINE is buffered in its own
+    Azimuthal Equidistant CRS (centred on the ring, so distances are metric at
+    every latitude, and a buffered ring never wraps or folds -- avoiding the
+    antimeridian/pole artifacts of the flat lon/lat plane); cell centers are
+    tested in that same CRS and the per-ring results OR-accumulated, which also
+    sidesteps even-odd cancellation where buffers overlap. Buffering the LINE,
+    not the filled ring, makes a hole contribute only a near-shore strip, not
+    its whole basin. A lon/lat bbox prefilter keeps each inpoly2 call cheap.
     """
     npix = hp.nside2npix(nside)
     lon, lat = hp.pix2ang(nside, np.arange(npix), nest=nest, lonlat=True)
@@ -304,18 +267,14 @@ def land_mask(nside, rings=None, buffer_km=0.0, nest=False):
 
 
 def draw_coastline(segments=None, jump_factor=10.0, **kwargs):
-    """Overlay Natural Earth coastlines on the active healpy projection.
+    """Overlay coastline polylines on the active healpy (or plain lon/lat) axes.
 
-    Call *after* hp.mollview / hp.gnomview etc. so the current axes' projector
-    is used. `segments` is a list of (lon, lat) arrays from read_shp("coastline");
-    if None, read_shp("coastline") is called (downloading the data on first use). All
-    polylines are drawn in a single ax.plot call.
-
-    Uses the same trick as draw_boundaries: project lon/lat to map x/y with the
-    active projector, then put NaN breaks in *projected* space -- both between
-    separate coastline segments and across abnormally long (wrap-around)
-    segments at the +/-180 meridian (cut when longer than `jump_factor` x the
-    median segment).
+    Call *after* hp.mollview / hp.gnomview so the current axes' projector is
+    used. `segments` is a list of (lon, lat) arrays, read via
+    read_shp("coastline") if None. Same trick as draw_boundaries: NaN breaks
+    go in *projected* space -- between segments and across antimeridian
+    wrap-arounds (> `jump_factor` x the median segment) -- so everything draws
+    in one plot call.
     """
     if segments is None:
         segments = read_shp("coastline")
@@ -349,14 +308,12 @@ def draw_coastline(segments=None, jump_factor=10.0, **kwargs):
 
 
 def cell_vertices(nside, pixels=None, nest=False, lonlat=True):
-    """Return the 4 corner coordinates of HEALPix cells.
+    """Return the 4 corner coordinates of HEALPix cells, each shaped (Ncell, 4).
 
-    Uses hp.boundaries with step=1, which gives the 4 corner unit vectors per
-    cell (counterclockwise as seen from outside the sphere -- the order mesh
-    formats like SCRIP/UGRID expect). `nest` must match how `pixels` are indexed.
-
-    With lonlat=True (default) returns (lon, lat), each shaped (Ncell, 4), in
-    degrees. With lonlat=False returns (theta, phi) in radians instead.
+    Corners come from hp.boundaries(step=1), counterclockwise as seen from
+    outside the sphere -- the order mesh formats like SCRIP/UGRID expect.
+    `nest` must match how `pixels` are indexed. Returns (lon, lat) in degrees,
+    or (theta, phi) in radians with lonlat=False.
     """
     if pixels is None:
         pixels = np.arange(hp.nside2npix(nside))
@@ -371,14 +328,10 @@ def cell_vertices(nside, pixels=None, nest=False, lonlat=True):
 def show_ordering(nside=2):
     """Figure explaining HEALPix pixel numbering.
 
-    Top panel: RING ordering "unrolled" to longitude x latitude, where each ring
-    is a horizontal row -- numbering goes ring by ring N->S, and west->east
-    within a ring (the gray line traces that sweep). This makes the RING scheme
-    obvious, since on the sphere the rings are harder to read.
-
-    Bottom panels: the same cells on the sphere, labeled in RING (left) and
-    NESTED (right). Same cells in every panel; only the index differs. White
-    cells, no fill -- just outlines and the numbers.
+    Top: RING ordering "unrolled" to lon x lat, one horizontal row per ring
+    (numbering runs N->S, W->E within a ring; the gray line traces the sweep).
+    Bottom: the same cells on the sphere, labeled in RING (left) and NESTED
+    (right) -- identical cells, only the index differs.
     """
     npix = hp.nside2npix(nside)
     ring_idx = np.arange(npix)
@@ -463,7 +416,7 @@ def main():
     field[ice_only] = 0.5
     hp.mollview(field, title=f"HEALPix land + ice-shelf mask  Nside={nside}",
                 cbar=False, cmap="YlGn", min=0, max=1, bgcolor="white")
-    draw_boundaries(nside, step=1, color="k", lw=0.5)            # base ~100 km
+    draw_boundaries(nside, step=1, color="k", lw=0.5)            # base mesh edges
     draw_coastline(coastline, color="b", lw=0.5)
     draw_coastline(ice_rings, color="c", lw=0.5)                 # ice-shelf edges
     print(f"\n mask shape: {mask.shape}, lon shape: {lon.shape}, lat shape: {lat.shape}")
@@ -471,9 +424,9 @@ def main():
     # --- Regional zoom: base mesh over the coastline ---
     center_lon, center_lat = 0.0, 30.0
     hp.gnomview(field, rot=(center_lon, center_lat), reso=2.0, xsize=800,
-                title=f"base Nside={nside} (~100 km)",
+                title=f"base Nside={nside} (~{target_km:.0f} km)",
                 cbar=False, badcolor="white", bgcolor="white")
-    draw_boundaries(nside, step=8, color="k", lw=0.4)            # base ~100 km
+    draw_boundaries(nside, step=8, color="k", lw=0.4)            # base mesh edges
     draw_coastline(coastline, color="g", lw=2.0)
 
     # --- RING vs NESTED numbering (small Nside so the indices are legible) ---
