@@ -37,16 +37,6 @@ R_EARTH_KM = 6371.0  # mean Earth radius
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
-# Mirrors for a Natural Earth 10m physical layer ({name} = e.g. ne_10m_land).
-# The naturalearthdata.com endpoint is frequently flaky (406/500); it redirects
-# to the naciscdn.org CDN, which we try as a fallback mirror.
-NE_PHYSICAL_MIRRORS = (
-    "https://www.naturalearthdata.com/http//www.naturalearthdata.com/"
-    "download/10m/physical/{name}.zip",
-    "https://naciscdn.org/naturalearth/10m/physical/{name}.zip",
-)
-
-
 def download_ne_physical(layer, data_dir=DATA_DIR):
     """Download and unzip a Natural Earth 10m physical layer if missing.
 
@@ -61,18 +51,24 @@ def download_ne_physical(layer, data_dir=DATA_DIR):
 
     os.makedirs(dest_dir, exist_ok=True)
     zip_path = os.path.join(dest_dir, name + ".zip")
+    mirrors = (
+        "https://www.naturalearthdata.com/http//www.naturalearthdata.com/"
+        "download/10m/physical/{name}.zip",
+        "https://naciscdn.org/naturalearth/10m/physical/{name}.zip",
+    )
     last_err = None
-    for tmpl in NE_PHYSICAL_MIRRORS:
+    for tmpl in mirrors:
         url = tmpl.format(name=name)
         try:
-            print(f"Downloading {name} from {url} ...")
+            print(f"  ↓  {name}")
+            print(f"     {url}")
             # The server rejects the default urllib user-agent, so spoof a browser.
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req) as resp, open(zip_path, "wb") as f:
                 f.write(resp.read())
             break
         except (urllib.error.URLError, urllib.error.HTTPError) as e:
-            print(f"  failed ({e}); trying next mirror...")
+            print(f"     failed ({e}); trying next mirror ...")
             last_err = e
     else:
         raise RuntimeError(f"could not download {name}: {last_err}")
@@ -80,7 +76,7 @@ def download_ne_physical(layer, data_dir=DATA_DIR):
     with zipfile.ZipFile(zip_path) as zf:
         zf.extractall(dest_dir)
     os.remove(zip_path)
-    print(f"{name} extracted to {dest_dir}")
+    print(f"  ✓  {name}  →  {dest_dir}")
     return shp_path
 
 
@@ -91,16 +87,19 @@ def nside_for_resolution(target_km, radius_km=R_EARTH_KM):
     return int(candidates[np.argmin(np.abs(resol_km - target_km))])
 
 
-def describe(nside, radius_km=R_EARTH_KM):
+def describe(nside, nest=True, radius_km=R_EARTH_KM):
     """Print the mesh's Nside, cell count, pixel size and area; return Npix."""
     npix = hp.nside2npix(nside)
     resol_km = hp.nside2resol(nside) * radius_km
     pix_area_km2 = hp.nside2pixarea(nside) * radius_km**2
-    print(f"Nside           : {nside}")
-    print(f"Npix (cells)    : {npix:,}")
-    print(f"Pixel size      : {resol_km:8.2f} km")
-    print(f"Pixel area      : {pix_area_km2:12.2f} km^2")
-    print(f"Ordering        : RING")
+    ordering = "NESTED" if nest else "RING"
+    W = 44
+    print(f"── Mesh {'─' * (W - 7)}")
+    print(f"  Nside      : {nside:>8}")
+    print(f"  Cells      : {npix:>8,}")
+    print(f"  Pixel size : {resol_km:>8.2f} km")
+    print(f"  Pixel area : {pix_area_km2:>8.2f} km\u00b2")
+    print(f"  Ordering   : {ordering}")
     return npix
 
 
@@ -194,7 +193,7 @@ def rings_to_node_edge(rings):
     return np.concatenate(nodes), np.concatenate(edges)
 
 
-def land_mask(nside, rings=None, buffer_km=0.0, nest=False):
+def land_mask(nside, rings=None, buffer_km=0.0, nest=True):
     """Binary land/ocean mask for every HEALPix cell at `nside`.
 
     Returns a boolean array of length Npix: True where the cell counts as land.
@@ -208,15 +207,11 @@ def land_mask(nside, rings=None, buffer_km=0.0, nest=False):
     The rings are pre-clipped to lon [-180, 180], so no antimeridian or pole
     special-casing is needed in this planar test.
 
-    With `buffer_km > 0`, a cell is land when its center lies within that
-    distance of any ring. Each ring's boundary LINE is buffered in its own
-    Azimuthal Equidistant CRS (centred on the ring, so distances are metric at
-    every latitude, and a buffered ring never wraps or folds -- avoiding the
-    antimeridian/pole artifacts of the flat lon/lat plane); cell centers are
-    tested in that same CRS and the per-ring results OR-accumulated, which also
-    sidesteps even-odd cancellation where buffers overlap. Buffering the LINE,
-    not the filled ring, makes a hole contribute only a near-shore strip, not
-    its whole basin. A lon/lat bbox prefilter keeps each inpoly2 call cheap.
+    With `buffer_km > 0`, a cell is land when its center falls *inside* the
+    rings (point-in-polygon, same as the buffer_km=0 case) **or** lies within
+    that distance of any ring boundary. The interior test uses one merged
+    inpoly2 graph; the coastal-strip test buffers each ring boundary LINE in
+    its own Azimuthal Equidistant CRS and OR-accumulates the per-ring results.
     """
     npix = hp.nside2npix(nside)
     lon, lat = hp.pix2ang(nside, np.arange(npix), nest=nest, lonlat=True)
@@ -232,9 +227,16 @@ def land_mask(nside, rings=None, buffer_km=0.0, nest=False):
         return inside
 
     t0 = time.perf_counter()
+
+    # Interior cells: plain point-in-polygon on the merged graph.
+    node, edge = rings_to_node_edge(
+        np.column_stack([rlon, rlat]) for rlon, rlat in rings)
+    interior, _on = inpoly2(np.column_stack([lon, lat]), node, edge)
+    mask = interior.copy()
+
+    # Coastal-strip cells: buffer each ring boundary and OR the results.
     buffer_deg = buffer_km / (np.pi * R_EARTH_KM / 180.0)   # ~deg latitude margin
     wgs84 = CRS.from_epsg(4326)
-    mask = np.zeros(npix, dtype=bool)
     for rlon, rlat in rings:
         ring = np.column_stack([rlon, rlat])
         if len(ring) < 4:                              # need >=3 distinct verts
@@ -261,8 +263,8 @@ def land_mask(nside, rings=None, buffer_km=0.0, nest=False):
         good = np.isfinite(cx) & np.isfinite(cy)       # drop antipodal projections
         inside, _on = inpoly2(np.column_stack([cx[good], cy[good]]), node, edge)
         mask[cand[good][inside]] = True
-    print(f"land_mask: {int(mask.sum())} cells within {buffer_km:.0f} km "
-          f"of {len(rings)} rings in {time.perf_counter() - t0:.2f}s")
+    print(f"  land_mask  : {int(mask.sum()):,} cells within {buffer_km:.0f} km "
+          f"of {len(rings):,} rings  [{time.perf_counter() - t0:.2f}s]")
     return mask
 
 
@@ -307,7 +309,7 @@ def draw_coastline(segments=None, jump_factor=10.0, **kwargs):
     ax.plot(x, y, **kwargs)
 
 
-def cell_vertices(nside, pixels=None, nest=False, lonlat=True):
+def cell_vertices(nside, pixels=None, nest=True, lonlat=True):
     """Return the 4 corner coordinates of HEALPix cells, each shaped (Ncell, 4).
 
     Corners come from hp.boundaries(step=1), counterclockwise as seen from
@@ -323,6 +325,78 @@ def cell_vertices(nside, pixels=None, nest=False, lonlat=True):
     corners = np.transpose(vecs, (0, 2, 1)).reshape(-1, 3)   # (N*4, 3)
     a, b = hp.vec2ang(corners, lonlat=lonlat)
     return a.reshape(-1, 4), b.reshape(-1, 4)
+
+
+def write_scrip(nside, mask, filename, nest=True, description="", author=""):
+    """Write a SCRIP-format NetCDF grid file for the active HEALPix cells.
+
+    Parameters
+    ----------
+    nside       : int
+                  HEALPix Nside parameter (power of 2); controls resolution.
+    mask        : bool array, shape (Npix,)
+                  Boolean mask of active cells (True = include). Only these
+                  cells are written; grid_size = mask.sum().
+    filename    : str
+                  Output NetCDF file path.
+    nest        : bool, optional (default True)
+                  Pixel ordering of `mask`. Must match the ordering used when
+                  the mask was built. True = NESTED, False = RING.
+    description : str, optional
+                  Human-readable description of the mesh written as the
+                  global attribute ``description``.
+    author      : str, optional
+                  Developer / creator name written as the global attribute
+                  ``author``.
+    """
+    import netCDF4 as nc
+
+    healpix_id = np.flatnonzero(mask)            # NESTED pixel indices of active cells
+    n = len(healpix_id)
+
+    lon_c, lat_c = hp.pix2ang(nside, healpix_id, nest=nest, lonlat=True)
+    lon_v, lat_v = cell_vertices(nside, pixels=healpix_id, nest=nest, lonlat=True)
+    area = hp.nside2pixarea(nside)               # steradians; same for every cell
+
+    with nc.Dataset(filename, "w") as ds:
+        if description:
+            ds.description = description
+        if author:
+            ds.author = author
+
+        ds.createDimension("grid_size",    n)
+        ds.createDimension("grid_corners", 4)
+        ds.createDimension("grid_rank",    1)
+
+        v = ds.createVariable("grid_dims", "i4", ("grid_rank",))
+        v[:] = n
+
+        v = ds.createVariable("grid_center_lat", "f8", ("grid_size",))
+        v.units = "degrees"
+        v[:] = lat_c
+
+        v = ds.createVariable("grid_center_lon", "f8", ("grid_size",))
+        v.units = "degrees"
+        v[:] = lon_c
+
+        v = ds.createVariable("grid_corner_lat", "f8", ("grid_size", "grid_corners"))
+        v.units = "degrees"
+        v[:] = lat_v
+
+        v = ds.createVariable("grid_corner_lon", "f8", ("grid_size", "grid_corners"))
+        v.units = "degrees"
+        v[:] = lon_v
+
+        v = ds.createVariable("grid_imask", "i4", ("grid_size",))
+        v[:] = np.ones(n, dtype=np.int32)
+
+        v = ds.createVariable("grid_area", "f8", ("grid_size",))
+        v[:] = np.full(n, area)
+
+        v = ds.createVariable("healpix_id", "i4", ("grid_size",))
+        v[:] = healpix_id
+
+    print(f"  wrote {filename}  ({n:,} cells, Nside={nside})")
 
 
 def show_ordering(nside=2):
@@ -374,109 +448,3 @@ def show_ordering(nside=2):
         for i in range(npix):
             hp.projtext(lon[i], lat[i], str(labels[i]), lonlat=True,
                         ha="center", va="center", fontsize=8)
-
-
-def main():
-    coastline = read_shp("coastline")
-    print(f"Coastline: {len(coastline)} polyline segments\n")
-
-    target_km = 50.0
-    nside = nside_for_resolution(target_km)
-    print(f"Target base resolution: {target_km:.0f} km -> nearest Nside\n")
-    npix = describe(nside)
-
-    # Pixel centers as longitude/latitude (degrees). lonlat=True returns (lon, lat).
-    ipix = np.arange(npix)
-    lon, lat = hp.pix2ang(nside, ipix, lonlat=True)
-    # healpy returns lon in [0, 360); wrap to [-180, 180] to match the coastline.
-    lon = (lon + 180.0) % 360.0 - 180.0
-
-    # Sanity check: every pixel has equal area (areas sum to full sphere).
-    total_area = hp.nside2pixarea(nside) * npix
-    print(f"\nSum of pixel areas = {total_area:.6f} sr (4*pi = {4*np.pi:.6f})")
-
-    # --- Land + ice-shelf mask: color each cell land / ice shelf / ocean ---
-    mask = land_mask(nside)
-    print(f"\nLand-ocean mask: {mask.sum()} / {mask.size} cells on land "
-          f"({100 * mask.mean():.1f}%)")
-
-    # Antarctic ice shelves are floating ice absent from the land layer; include
-    # cells whose centre falls inside an ice-shelf polygon (same PIP test).
-    ice_rings = read_shp("antarctic_ice_shelves_polys")
-    ice_mask = land_mask(nside, rings=ice_rings)
-    ice_only = ice_mask & ~mask                                 # ice beyond land
-    domain = mask | ice_mask                                    # full model domain
-    print(f"Antarctic ice shelves: {ice_only.sum()} extra cells "
-          f"from {len(ice_rings)} rings")
-    print(f"Domain (land + ice)  : {domain.sum()} / {domain.size} cells "
-          f"({100 * domain.mean():.1f}%)")
-
-    # Value 1.0 = land, 0.5 = ice shelf (lighter green in YlGn), 0.0 = ocean.
-    field = np.where(mask, 1.0, 0.0)
-    field[ice_only] = 0.5
-    hp.mollview(field, title=f"HEALPix land + ice-shelf mask  Nside={nside}",
-                cbar=False, cmap="YlGn", min=0, max=1, bgcolor="white")
-    draw_boundaries(nside, step=1, color="k", lw=0.5)            # base mesh edges
-    draw_coastline(coastline, color="b", lw=0.5)
-    draw_coastline(ice_rings, color="c", lw=0.5)                 # ice-shelf edges
-    print(f"\n mask shape: {mask.shape}, lon shape: {lon.shape}, lat shape: {lat.shape}")
-
-    # --- Regional zoom: base mesh over the coastline ---
-    center_lon, center_lat = 0.0, 30.0
-    hp.gnomview(field, rot=(center_lon, center_lat), reso=2.0, xsize=800,
-                title=f"base Nside={nside} (~{target_km:.0f} km)",
-                cbar=False, badcolor="white", bgcolor="white")
-    draw_boundaries(nside, step=8, color="k", lw=0.4)            # base mesh edges
-    draw_coastline(coastline, color="g", lw=2.0)
-
-    # --- RING vs NESTED numbering (small Nside so the indices are legible) ---
-    # show_ordering(nside=2)
-
-    xv, yv = cell_vertices(nside, lonlat=True)
-
-    plt.figure(figsize=(12, 6))
-    #plt.plot(lon, lat, "o", markersize=2, color="orange", label="pixel centers")
-    #draw_coastline(coastline, color="green", lw=0.5)   # global coastline
-    print(f"\n coastline: {len(coastline)} polyline segments")
-
-    # --- All land polygon rings, each outlined in a different color ---
-    land_rings = read_shp("land")
-    print(f" land: {len(land_rings)} rings")
-
-    # Cells within buf_km of any coast: buffer each ring in its own metric CRS
-    # and test the cell centres there, OR-ing the per-ring results.
-    buf_km = 50.0
-    buf_mask = land_mask(nside, rings=land_rings, buffer_km=buf_km)
-    print(f" cells within {buf_km:.0f} km of a coast: {buf_mask.sum()} "
-          f"({100 * buf_mask.mean():.1f}%)")
-
-    # Same buffered test for the ice-shelf rings: cells within buf_km of a shelf
-    # edge. ice_buf_only is what the buffer newly adds beyond the land+ice domain.
-    ice_buf_mask = land_mask(nside, rings=ice_rings, buffer_km=buf_km)
-    ice_buf_only = ice_buf_mask & ~domain
-    print(f" cells within {buf_km:.0f} km of an ice shelf: {ice_buf_mask.sum()} "
-          f"({100 * ice_buf_mask.mean():.1f}%)")
-
-    cmap = plt.get_cmap("hsv")
-    for i, (rlon, rlat) in enumerate(land_rings):
-        plt.plot(rlon, rlat, "-", lw=0.5, color=cmap(i / len(land_rings)))
-    for rlon, rlat in ice_rings:                                # ice-shelf outlines
-        plt.plot(rlon, rlat, "-", lw=0.5, color="c")
-    plt.plot(lon[buf_mask & ~mask], lat[buf_mask & ~mask], "o", markersize=1,
-             color="red", label=f"cells within {buf_km:.0f} km of coast")
-    plt.plot(lon[mask], lat[mask], "o", markersize=1, color="black",
-             label="pixel centers on land")
-    plt.plot(lon[ice_only], lat[ice_only], "o", markersize=1, color="deepskyblue",
-             label="ice-shelf cells")
-    plt.plot(lon[ice_buf_only], lat[ice_buf_only], "o", markersize=1, color="orange",
-             label=f"cells within {buf_km:.0f} km of ice shelf")
-    plt.xlabel("longitude [deg]")
-    plt.ylabel("latitude [deg]")
-    plt.title(f"Natural Earth land rings ({len(land_rings)} rings)")
-    plt.legend(markerscale=6, loc="lower left")
-    plt.axis("equal")
-    plt.show()
-
-
-if __name__ == "__main__":
-    main()

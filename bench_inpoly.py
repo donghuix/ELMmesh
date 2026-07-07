@@ -1,7 +1,7 @@
 """
 Benchmark: inpoly.inpoly2 vs matplotlib.path.Path.contains_points.
 
-Both answer the same question used to build the land mask in test.py: for a set
+Both answer the same question used to build the land mask in healpix_utils.py: for a set
 of query points (HEALPix cell centers), which fall inside the Natural Earth land
 polygons? We build each method's geometry once, then time *only* the query call
 across several mesh resolutions (i.e. increasing numbers of query points).
@@ -32,7 +32,7 @@ import matplotlib.path as mpath
 
 from inpoly import inpoly2
 # reuse data loaders + the production (node, edge) builder from test.py
-from test import read_shp, rings_to_node_edge
+from healpix_utils import read_shp, rings_to_node_edge
 
 
 def land_path(rings):

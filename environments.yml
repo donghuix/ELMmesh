@@ -11,3 +11,4 @@ dependencies:
   - inpoly  # fast point-in-polygon test (dengwirda/inpoly-python) for the land mask
   - shapely  # buffer individual land rings for the coastal-proximity mask
   - pyproj  # per-ring Azimuthal Equidistant projection for metric (km) buffers
+  - netcdf4  # write SCRIP-format grid files
