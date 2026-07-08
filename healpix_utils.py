@@ -327,7 +327,8 @@ def cell_vertices(nside, pixels=None, nest=True, lonlat=True):
     return a.reshape(-1, 4), b.reshape(-1, 4)
 
 
-def write_scrip(nside, mask, filename, nest=True, description="", author=""):
+def write_scrip(nside, mask, filename, nest=True, description="", author="",
+                chunk=2_000_000, compress=True):
     """Write a SCRIP-format NetCDF grid file for the active HEALPix cells.
 
     Parameters
@@ -348,15 +349,38 @@ def write_scrip(nside, mask, filename, nest=True, description="", author=""):
     author      : str, optional
                   Developer / creator name written as the global attribute
                   ``author``.
+    chunk       : int, optional (default 2,000,000)
+                  Number of cells whose centers/corners are computed and
+                  written per pass. Centers and corners are streamed to disk in
+                  slices so the full-resolution corner arrays never all live in
+                  memory at once. ``hp.boundaries`` allocates an (n, 3, 4)
+                  float64 array (~96 bytes/cell), several times over; at
+                  Nside 4096 (~69M active cells) doing it in one shot needs tens
+                  of GB and gets OOM-killed. This bounds peak RAM to ~O(chunk);
+                  it does NOT change the on-disk layout (the file is identical
+                  to a single-shot write) and works for any NetCDF format.
+    compress    : bool, optional (default True)
+                  If True, store the per-cell variables with NetCDF4 chunked
+                  storage + zlib compression (much smaller file for large
+                  meshes; the constant grid_imask/grid_area shrink to almost
+                  nothing). NetCDF4-only feature -- requires a NetCDF4 reader
+                  (ESMF, ncremap, xarray all handle it) and is unavailable for
+                  classic NetCDF-3. Set False for an uncompressed file when a
+                  downstream tool needs classic NetCDF-3.
     """
     import netCDF4 as nc
 
     healpix_id = np.flatnonzero(mask)            # NESTED pixel indices of active cells
     n = len(healpix_id)
-
-    lon_c, lat_c = hp.pix2ang(nside, healpix_id, nest=nest, lonlat=True)
-    lon_v, lat_v = cell_vertices(nside, pixels=healpix_id, nest=nest, lonlat=True)
     area = hp.nside2pixarea(nside)               # steradians; same for every cell
+
+    # zlib compression needs chunked storage; align the disk chunk to the write
+    # loop so each pass fills whole chunks. 1-D vars use (chunk,), corner vars
+    # (chunk, 4). Empty grids get no chunksizes (0-length chunks are illegal).
+    kw1 = dict(zlib=True, complevel=4, chunksizes=(min(chunk, n),)) \
+        if compress and n else {}
+    kw2 = dict(zlib=True, complevel=4, chunksizes=(min(chunk, n), 4)) \
+        if compress and n else {}
 
     with nc.Dataset(filename, "w") as ds:
         if description:
@@ -368,33 +392,36 @@ def write_scrip(nside, mask, filename, nest=True, description="", author=""):
         ds.createDimension("grid_corners", 4)
         ds.createDimension("grid_rank",    1)
 
-        v = ds.createVariable("grid_dims", "i4", ("grid_rank",))
-        v[:] = n
+        ds.createVariable("grid_dims", "i4", ("grid_rank",))[:] = n
 
-        v = ds.createVariable("grid_center_lat", "f8", ("grid_size",))
-        v.units = "degrees"
-        v[:] = lat_c
+        center_lat = ds.createVariable("grid_center_lat", "f8", ("grid_size",), **kw1)
+        center_lat.units = "degrees"
+        center_lon = ds.createVariable("grid_center_lon", "f8", ("grid_size",), **kw1)
+        center_lon.units = "degrees"
+        corner_lat = ds.createVariable("grid_corner_lat", "f8",
+                                       ("grid_size", "grid_corners"), **kw2)
+        corner_lat.units = "degrees"
+        corner_lon = ds.createVariable("grid_corner_lon", "f8",
+                                       ("grid_size", "grid_corners"), **kw2)
+        corner_lon.units = "degrees"
+        imask     = ds.createVariable("grid_imask", "i4", ("grid_size",), **kw1)
+        grid_area = ds.createVariable("grid_area",  "f8", ("grid_size",), **kw1)
+        hp_id     = ds.createVariable("healpix_id", "i4", ("grid_size",), **kw1)
 
-        v = ds.createVariable("grid_center_lon", "f8", ("grid_size",))
-        v.units = "degrees"
-        v[:] = lon_c
-
-        v = ds.createVariable("grid_corner_lat", "f8", ("grid_size", "grid_corners"))
-        v.units = "degrees"
-        v[:] = lat_v
-
-        v = ds.createVariable("grid_corner_lon", "f8", ("grid_size", "grid_corners"))
-        v.units = "degrees"
-        v[:] = lon_v
-
-        v = ds.createVariable("grid_imask", "i4", ("grid_size",))
-        v[:] = np.ones(n, dtype=np.int32)
-
-        v = ds.createVariable("grid_area", "f8", ("grid_size",))
-        v[:] = np.full(n, area)
-
-        v = ds.createVariable("healpix_id", "i4", ("grid_size",))
-        v[:] = healpix_id
+        # Stream centers/corners to disk chunk-by-chunk so the (n, 3, 4) corner
+        # arrays are never fully materialized -- keeps peak RAM ~O(chunk).
+        for i in range(0, n, chunk):
+            j = min(i + chunk, n)
+            pix = healpix_id[i:j]
+            lon_c, lat_c = hp.pix2ang(nside, pix, nest=nest, lonlat=True)
+            lon_v, lat_v = cell_vertices(nside, pixels=pix, nest=nest, lonlat=True)
+            center_lat[i:j] = lat_c
+            center_lon[i:j] = lon_c
+            corner_lat[i:j, :] = lat_v
+            corner_lon[i:j, :] = lon_v
+            imask[i:j] = 1
+            grid_area[i:j] = area
+            hp_id[i:j] = pix
 
     print(f"  wrote {filename}  ({n:,} cells, Nside={nside})")
 

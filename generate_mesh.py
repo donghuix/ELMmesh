@@ -24,7 +24,7 @@ from healpix_utils import (
 )
 
 
-def main(target_km=100.0, buf_km=50.0):
+def main(target_km=100.0, buf_km=50.0, plot=False, compress=True):
     W = 44
 
     coastline = read_shp("coastline")
@@ -44,10 +44,6 @@ def main(target_km=100.0, buf_km=50.0):
     print(f"  Sphere     : {total_area:.6f} sr  (4\u03c0 = {4*np.pi:.6f})")
     print("─" * W)
 
-    ipix = np.arange(npix)
-    lon, lat = hp.pix2ang(nside, ipix, nest=True, lonlat=True)
-    lon = (lon + 180.0) % 360.0 - 180.0
-
     print(f"\n── Masks {'─' * (W - 8)}")
     land = land_mask(nside, rings=land_rings, buffer_km=buf_km)
     ice  = land_mask(nside, rings=ice_rings,  buffer_km=buf_km)
@@ -62,7 +58,23 @@ def main(target_km=100.0, buf_km=50.0):
     write_scrip(nside, mask, scrip_path,
                 description=f"Global HEALPix land+ice mesh, Nside={nside}, "
                             f"target resolution {target_km:.0f} km, NESTED ordering",
-                author="Donghui Xu")
+                author="Donghui Xu", compress=compress)
+
+    # Visualization builds full-Npix arrays (lon/lat/field) and draws every
+    # cell -- fine at coarse resolution, but infeasible for fine meshes (a
+    # 201M-cell mollview + millions of scatter markers exhausts memory). Off by
+    # default; only render when asked and the mesh is small enough.
+    if not plot:
+        return
+    PLOT_MAX_NPIX = 5_000_000
+    if npix > PLOT_MAX_NPIX:
+        print(f"  skipping plots: {npix:,} cells > {PLOT_MAX_NPIX:,} "
+              f"(too large to visualize; use a coarser --target-km)")
+        return
+
+    ipix = np.arange(npix)
+    lon, lat = hp.pix2ang(nside, ipix, nest=True, lonlat=True)
+    lon = (lon + 180.0) % 360.0 - 180.0
 
     field = np.where(land, 1.0, 0.0)
     field[ice_only] = 0.5
@@ -106,5 +118,13 @@ if __name__ == "__main__":
                         help="Target mesh resolution in km (default: 100)")
     parser.add_argument("--buf-km", type=float, default=50.0,
                         help="Coast/ice-shelf buffer distance in km (default: 50)")
+    parser.add_argument("--plot", action="store_true",
+                        help="Render diagnostic figures after writing the mesh "
+                             "(off by default; only for small/coarse meshes)")
+    parser.add_argument("--compress", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help="zlib-compress the NetCDF output (default: on; "
+                             "use --no-compress for uncompressed / NetCDF-3 use)")
     args = parser.parse_args()
-    main(target_km=args.target_km, buf_km=args.buf_km)
+    main(target_km=args.target_km, buf_km=args.buf_km, plot=args.plot,
+         compress=args.compress)

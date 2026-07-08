@@ -29,19 +29,34 @@ python generate_mesh.py
 
 # Custom resolution and buffer
 python generate_mesh.py --target-km 10 --buf-km 50
+
+# High-resolution mesh (Nside 4096, ~200 M cells) — memory-safe write
+python generate_mesh.py --target-km 1 --buf-km 50
+
+# Render diagnostic figures too (off by default; coarse meshes only)
+python generate_mesh.py --target-km 100 --plot
+
+# Write an uncompressed file (e.g. for a classic NetCDF-3 consumer)
+python generate_mesh.py --target-km 10 --no-compress
 ```
 
-This downloads the required [Natural Earth](https://www.naturalearthdata.com/) 10 m layers into `data/` on first run, prints mesh statistics, writes `SCRIPgrid_land_domain_<target>km_<buf>km.nc`, and shows diagnostic figures (Mollweide + gnomonic mask, and the raw land/ice rings over the selected cells).
+This downloads the required [Natural Earth](https://www.naturalearthdata.com/) 10 m layers into `data/` on first run, prints mesh statistics, and writes `SCRIPgrid_land_domain_<target>km_<buf>km.nc`. Diagnostic figures (Mollweide + gnomonic mask, and the raw land/ice rings over the selected cells) are **off by default** — pass `--plot` to render them; plotting is automatically skipped for meshes larger than 5 M cells, which are too large to visualize.
+
+### High-resolution meshes
+
+`write_scrip` **streams** cell centers/corners to disk in chunks (`chunk=2,000,000` cells per pass by default) instead of building every cell's geometry up front. The full-resolution `(n, 3, 4)` corner arrays are never all in memory at once, so peak RAM stays roughly constant regardless of mesh size. This is what makes fine meshes feasible: `--target-km 1` (Nside 4096, ~200 M cells, ~69 M active) previously exhausted memory and was OOM-killed during the NetCDF write. The chunked write does **not** change the file — the output is byte-for-byte identical to a single-pass write.
+
+The output is **zlib-compressed by default** (NetCDF-4 chunked storage), which greatly shrinks the file at high resolution — the constant `grid_imask` / `grid_area` compress to almost nothing. This requires a NetCDF-4-capable reader (ESMF, `ncremap`, xarray all handle it). Pass `--no-compress` (or `write_scrip(..., compress=False)`) for an uncompressed file when a downstream tool needs classic NetCDF-3.
 
 ## Repository layout
 
-| File | Purpose |
-|------|---------|
-| [`healpix_utils.py`](healpix_utils.py) | Core library — mesh sizing, data download, land/coast masking, plotting, SCRIP export. |
-| [`generate_mesh.py`](generate_mesh.py) | End-to-end demo/driver that ties the utilities together (CLI). |
-| [`bench_inpoly.py`](bench_inpoly.py) | Benchmark: `inpoly2` vs `matplotlib` point-in-polygon for the land mask. |
-| [`environments.yml`](environments.yml) | Conda environment specification. |
-| `data/` | Auto-downloaded Natural Earth shapefiles (`ne_10m_land`, `ne_10m_coastline`, `ne_10m_antarctic_ice_shelves_polys`). |
+| File                                    | Purpose                                                                                                                   |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| [`healpix_utils.py`](healpix_utils.py) | Core library — mesh sizing, data download, land/coast masking, plotting, SCRIP export.                                   |
+| [`generate_mesh.py`](generate_mesh.py) | End-to-end demo/driver that ties the utilities together (CLI).                                                            |
+| [`bench_inpoly.py`](bench_inpoly.py)   | Benchmark:`inpoly2` vs `matplotlib` point-in-polygon for the land mask.                                               |
+| [`environments.yml`](environments.yml) | Conda environment specification.                                                                                          |
+| `data/`                               | Auto-downloaded Natural Earth shapefiles (`ne_10m_land`, `ne_10m_coastline`, `ne_10m_antarctic_ice_shelves_polys`). |
 
 ## Function reference
 
@@ -75,6 +90,7 @@ Build [`inpoly2`](https://github.com/dengwirda/inpoly-python)'s `(node, edge)` g
 
 **`land_mask(nside, rings=None, buffer_km=0.0, nest=True)`**
 Binary land/ocean mask (boolean array of length `Npix`, `True` = land) for every HEALPix cell.
+
 - `rings` defaults to `read_shp("land")`; healpy `[0, 360)` center longitudes are wrapped to `[-180, 180]` to match the polygons.
 - `buffer_km = 0` (default): a cell is land when its **center** falls inside the rings (fast `inpoly2` point-in-polygon on one merged graph).
 - `buffer_km > 0`: land if the center is inside the rings **or** within that distance of any ring boundary. The coastal strip is computed by buffering each ring boundary line in its own Azimuthal Equidistant (AEQD) CRS for metric accuracy, then OR-accumulating results.
@@ -84,8 +100,11 @@ Binary land/ocean mask (boolean array of length `Npix`, `True` = land) for every
 **`cell_vertices(nside, pixels=None, nest=True, lonlat=True)`**
 Return the 4 corner coordinates of HEALPix cells, each shaped `(Ncell, 4)`, counterclockwise as seen from outside the sphere (the order SCRIP/UGRID expect). Returns `(lon, lat)` in degrees, or `(theta, phi)` in radians with `lonlat=False`.
 
-**`write_scrip(nside, mask, filename, nest=True, description="", author="")`**
+**`write_scrip(nside, mask, filename, nest=True, description="", author="", chunk=2_000_000, compress=True)`**
 Write a SCRIP-format NetCDF grid of the active cells (`mask == True`). `grid_size = mask.sum()`; writes center/corner lon-lat, per-cell area, an all-ones `grid_imask`, and the source `healpix_id` per cell. `nest` must match the ordering used to build `mask`.
+
+- `chunk`: cells whose centers/corners are computed and written per pass. The geometry is streamed to disk in slices so the `(n, 3, 4)` corner arrays are never all in memory — peak RAM stays ~`O(chunk)` regardless of mesh size (essential above Nside 4096, where a single-shot write needs tens of GB and gets OOM-killed). Does **not** change the on-disk layout: the file is byte-for-byte identical to a single-pass write.
+- `compress` (default `True`): store the per-cell variables with NetCDF-4 chunked storage + zlib (much smaller files at high resolution). NetCDF-4-only; set `False` for classic NetCDF-3 consumers.
 
 #### Plotting
 
@@ -100,8 +119,8 @@ Explanatory figure of HEALPix pixel numbering: RING ordering "unrolled" to lon �
 
 ### `generate_mesh.py`
 
-**`main(target_km=100.0, buf_km=50.0)`**
-End-to-end driver: load coastline / land / ice-shelf rings, pick `Nside` for `target_km`, compute buffered land and ice-shelf masks, combine them into the domain, write the SCRIP file, and render diagnostic figures. Run as a script with `--target-km` and `--buf-km` options.
+**`main(target_km=100.0, buf_km=50.0, plot=False, compress=True)`**
+End-to-end driver: load coastline / land / ice-shelf rings, pick `Nside` for `target_km`, compute buffered land and ice-shelf masks, combine them into the domain, and write the SCRIP file (zlib-compressed unless `compress=False`). Diagnostic figures are rendered only when `plot=True` **and** the mesh is ≤ 5 M cells (they build full-`Npix` arrays and draw every cell, infeasible for fine meshes). Run as a script with `--target-km`, `--buf-km`, `--plot`, and `--compress` / `--no-compress` options.
 
 ### `bench_inpoly.py`
 
@@ -118,11 +137,11 @@ Run with `python bench_inpoly.py`.
 
 `write_scrip` produces a NetCDF file with the standard SCRIP variables:
 
-| Variable | Dims | Description |
-|----------|------|-------------|
-| `grid_dims` | `(grid_rank,)` | Number of active cells |
-| `grid_center_lat` / `grid_center_lon` | `(grid_size,)` | Cell-center coordinates (degrees) |
-| `grid_corner_lat` / `grid_corner_lon` | `(grid_size, 4)` | Cell-corner coordinates (degrees) |
-| `grid_imask` | `(grid_size,)` | Active-cell mask (all 1) |
-| `grid_area` | `(grid_size,)` | Cell area (steradians) |
-| `healpix_id` | `(grid_size,)` | Source HEALPix pixel index (NESTED) |
+| Variable                                  | Dims               | Description                         |
+| ----------------------------------------- | ------------------ | ----------------------------------- |
+| `grid_dims`                             | `(grid_rank,)`   | Number of active cells              |
+| `grid_center_lat` / `grid_center_lon` | `(grid_size,)`   | Cell-center coordinates (degrees)   |
+| `grid_corner_lat` / `grid_corner_lon` | `(grid_size, 4)` | Cell-corner coordinates (degrees)   |
+| `grid_imask`                            | `(grid_size,)`   | Active-cell mask (all 1)            |
+| `grid_area`                             | `(grid_size,)`   | Cell area (steradians)              |
+| `healpix_id`                            | `(grid_size,)`   | Source HEALPix pixel index (NESTED) |
