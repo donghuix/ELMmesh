@@ -193,6 +193,30 @@ def rings_to_node_edge(rings):
     return np.concatenate(nodes), np.concatenate(edges)
 
 
+def ring_candidates(nside, rlon, rlat, lon_0, lat_0, buffer_rad, nest=True):
+    """Pixel indices within `buffer_rad` (great-circle, radians) of a ring.
+
+    `(lon_0, lat_0)` is the ring's reference center (degrees); `(rlon, rlat)`
+    its vertices (degrees). Finds candidates with `hp.query_disc` -- a
+    HEALPix hierarchical lookup -- around a disc large enough to cover every
+    ring vertex plus the buffer, so cost depends on the ring's own extent and
+    local pixel density, not on `npix`. This replaces scanning a lon/lat
+    bounding box against the full pixel array, which was O(rings x npix) and
+    dominated land_mask()'s runtime at high resolution.
+
+    `inclusive=True` makes the disc a safe superset (may include a few extra
+    pixels near its edge); callers still test each candidate exactly (e.g.
+    via inpoly2), so a superset never changes the result. Being a true
+    spherical radius, it also doesn't share the flat lon/lat degree-margin
+    bbox's flaw of under-covering the needed longitude span near the poles.
+    """
+    center_vec = hp.ang2vec(lon_0, lat_0, lonlat=True)
+    vert_vec = hp.ang2vec(rlon, rlat, lonlat=True)
+    max_vert_angle = np.arccos(np.clip(vert_vec @ center_vec, -1.0, 1.0)).max()
+    radius = min(max_vert_angle + buffer_rad + 1e-6, np.pi)  # tiny safety margin
+    return hp.query_disc(nside, center_vec, radius, nest=nest, inclusive=True)
+
+
 def land_mask(nside, rings=None, buffer_km=0.0, nest=True):
     """Binary land/ocean mask for every HEALPix cell at `nside`.
 
@@ -212,6 +236,10 @@ def land_mask(nside, rings=None, buffer_km=0.0, nest=True):
     that distance of any ring boundary. The interior test uses one merged
     inpoly2 graph; the coastal-strip test buffers each ring boundary LINE in
     its own Azimuthal Equidistant CRS and OR-accumulates the per-ring results.
+    Candidate cells for each ring are found with `hp.query_disc` (a HEALPix
+    hierarchical query) rather than scanning the full pixel array, so the
+    coastal-strip test's cost no longer scales with `npix` per ring -- see
+    the loop below.
     """
     npix = hp.nside2npix(nside)
     lon, lat = hp.pix2ang(nside, np.arange(npix), nest=nest, lonlat=True)
@@ -235,7 +263,7 @@ def land_mask(nside, rings=None, buffer_km=0.0, nest=True):
     mask = interior.copy()
 
     # Coastal-strip cells: buffer each ring boundary and OR the results.
-    buffer_deg = buffer_km / (np.pi * R_EARTH_KM / 180.0)   # ~deg latitude margin
+    buffer_rad = buffer_km / R_EARTH_KM                      # buffer angle, radians
     wgs84 = CRS.from_epsg(4326)
     for rlon, rlat in rings:
         ring = np.column_stack([rlon, rlat])
@@ -244,14 +272,12 @@ def land_mask(nside, rings=None, buffer_km=0.0, nest=True):
         poly = Polygon(ring).buffer(0)                 # repair self-intersections
         if poly.is_empty:
             continue
-        x0, y0, x1, y1 = poly.bounds                   # lon/lat bbox prefilter
-        cand = np.flatnonzero((lat >= y0 - buffer_deg) & (lat <= y1 + buffer_deg) &
-                              (lon >= x0 - buffer_deg) & (lon <= x1 + buffer_deg))
+        lon_0, lat_0 = float(np.mean(rlon)), float(np.mean(rlat))
+        cand = ring_candidates(nside, rlon, rlat, lon_0, lat_0, buffer_rad, nest=nest)
         if cand.size == 0:
             continue
         aeqd = CRS.from_proj4(
-            f"+proj=aeqd +lat_0={float(np.mean(rlat))} "
-            f"+lon_0={float(np.mean(rlon))} +datum=WGS84 +units=m +no_defs")
+            f"+proj=aeqd +lat_0={lat_0} +lon_0={lon_0} +datum=WGS84 +units=m +no_defs")
         fwd = Transformer.from_crs(wgs84, aeqd, always_xy=True).transform
         buf_m = transform(fwd, poly).boundary.buffer(buffer_km * 1000.0)  # coast strip
         node, edge = rings_to_node_edge(                # exterior + holes of each part
