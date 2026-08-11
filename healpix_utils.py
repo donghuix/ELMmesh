@@ -413,6 +413,9 @@ def write_scrip(nside, mask, filename, nest=True, description="", author="",
             ds.description = description
         if author:
             ds.author = author
+        ds.nside = nside          # lets readers (e.g. plot_mesh.py) turn
+                                   # healpix_id back into a quadtree without
+                                   # already knowing the mesh resolution
 
         ds.createDimension("grid_size",    n)
         ds.createDimension("grid_corners", 4)
