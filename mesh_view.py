@@ -39,3 +39,22 @@ def load_mesh_index(nc_path, nside_override=None):
                 "regenerate the mesh, or pass --nside N")
         healpix_id = np.asarray(ds.variables["healpix_id"][:])
     return mesh_nside, healpix_id
+
+
+def coarse_tile_index(healpix_id, mesh_nside, coarse_nside):
+    """Bin ascending, NESTED `healpix_id` (at `mesh_nside`) into
+    `coarse_nside` tiles.
+
+    Returns (tile_ids, row_start, row_end): parallel arrays, one entry per
+    coarse tile with >=1 active fine cell, `tile_ids` ascending.
+    `healpix_id[row_start[i]:row_end[i]]` are exactly the fine cells (and
+    file rows -- see module docstring) belonging to coarse tile
+    `tile_ids[i]`.
+    """
+    k = 2 * (int(np.log2(mesh_nside)) - int(np.log2(coarse_nside)))
+    coarse_npix = hp.nside2npix(coarse_nside)
+    boundaries = np.arange(coarse_npix + 1, dtype=np.int64) << k
+    idx = np.searchsorted(healpix_id, boundaries)
+    counts = np.diff(idx)
+    nonempty = np.flatnonzero(counts)
+    return nonempty, idx[nonempty], idx[nonempty + 1]
