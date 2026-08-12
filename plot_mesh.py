@@ -89,8 +89,14 @@ class MeshViewer:
         # draw_coastline() targets plt.gca(); make sure that's OUR axes, not
         # whichever figure pyplot happens to consider current.
         plt.sca(self.ax)
+        # Absolute cut threshold, not draw_coastline's median-relative
+        # default: these are plain lon/lat axes, where the relative rule
+        # deletes ~8,000 legitimate coastline links (its threshold, ~0.18 deg,
+        # falls inside Natural Earth's normal 0-0.50 deg spread). Harmless at
+        # world scale, but it shreds the coastline once zoomed into a tile.
+        # 180 deg cuts only a genuine antimeridian wrap.
         draw_coastline(self.coastline, color=COASTLINE_COLOR,
-                        lw=COASTLINE_LW)
+                        lw=COASTLINE_LW, max_jump_deg=180.0)
 
     def draw_overview(self):
         self.ax.clear()
