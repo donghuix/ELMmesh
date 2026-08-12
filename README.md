@@ -42,6 +42,27 @@ python generate_mesh.py --target-km 10 --no-compress
 
 This downloads the required [Natural Earth](https://www.naturalearthdata.com/) 10 m layers into `data/` on first run, prints mesh statistics, and writes `SCRIPgrid_land_domain_<target>km_<buf>km.nc`. Diagnostic figures (Mollweide + gnomonic mask, and the raw land/ice rings over the selected cells) are **off by default** — pass `--plot` to render them; plotting is automatically skipped for meshes larger than 5 M cells, which are too large to visualize.
 
+### Visualizing a mesh
+
+`generate_mesh.py --plot` is capped at 5 M cells -- infeasible above that.
+For any resolution, including `--target-km 1`/`2` (100M+ cells),
+`plot_mesh.py` opens an interactive window on the SCRIP file: a coarse,
+boundary-only overview you click to zoom into a tile's actual cells.
+
+```bash
+python plot_mesh.py SCRIPgrid_land_domain_10km_50km.nc
+
+# Coarser/finer overview tile grid (default nside=16, 3072 tiles)
+python plot_mesh.py SCRIPgrid_land_domain_1km_50km.nc --coarse-nside 32
+
+# File written before write_scrip() recorded `nside` (see above)
+python plot_mesh.py old_mesh.nc --nside 4096
+```
+
+Click a tile to zoom in; press `b` or `Esc` to go back to the overview.
+Tiles are read as a contiguous slice of the file (via HEALPix NESTED
+ordering), so zooming in never loads the rest of the mesh.
+
 ### High-resolution meshes
 
 `write_scrip` **streams** cell centers/corners to disk in chunks (`chunk=2,000,000` cells per pass by default) instead of building every cell's geometry up front. The full-resolution `(n, 3, 4)` corner arrays are never all in memory at once, so peak RAM stays roughly constant regardless of mesh size. This is what makes fine meshes feasible: `--target-km 1` (Nside 4096, ~200 M cells, ~69 M active) previously exhausted memory and was OOM-killed during the NetCDF write. The chunked write does **not** change the file — the output is byte-for-byte identical to a single-pass write.
@@ -54,6 +75,8 @@ The output is **zlib-compressed by default** (NetCDF-4 chunked storage), which g
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | [`healpix_utils.py`](healpix_utils.py) | Core library — mesh sizing, data download, land/coast masking, plotting, SCRIP export.                                   |
 | [`generate_mesh.py`](generate_mesh.py) | End-to-end demo/driver that ties the utilities together (CLI).                                                            |
+| [`plot_mesh.py`](plot_mesh.py)         | Interactive viewer for a SCRIP mesh file: coarse overview, click a tile to zoom in.                                       |
+| [`mesh_view.py`](mesh_view.py)         | Logic behind `plot_mesh.py` (SCRIP reading, HEALPix quadtree binning, polygon construction) -- no GUI code, unit-tested.  |
 | [`bench_inpoly.py`](bench_inpoly.py)   | Benchmark:`inpoly2` vs `matplotlib` point-in-polygon for the land mask.                                               |
 | [`environments.yml`](environments.yml) | Conda environment specification.                                                                                          |
 | `data/`                               | Auto-downloaded Natural Earth shapefiles (`ne_10m_land`, `ne_10m_coastline`, `ne_10m_antarctic_ice_shelves_polys`). |
@@ -145,3 +168,7 @@ Run with `python bench_inpoly.py`.
 | `grid_imask`                            | `(grid_size,)`   | Active-cell mask (all 1)            |
 | `grid_area`                             | `(grid_size,)`   | Cell area (steradians)              |
 | `healpix_id`                            | `(grid_size,)`   | Source HEALPix pixel index (NESTED) |
+
+Global attributes: `description`, `author`, and `nside` (the mesh's HEALPix
+`Nside` -- read by `plot_mesh.py` to interpret `healpix_id` as a quadtree;
+files written before this attribute was added need `plot_mesh.py --nside N`).
