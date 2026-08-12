@@ -1,18 +1,27 @@
-"""Tests for plot_mesh.MeshViewer. Runs headless (Agg backend) -- exercises
-the click/key event handlers directly with synthetic events, no real window
-needed. Run: PYTHONPATH=. python3 -m unittest tests.test_plot_mesh -v
+"""Tests for plot_mesh.MeshViewer. Runs headless (Agg backend) -- mostly
+exercises the click/key event handlers directly with synthetic events, no
+real window needed. TestMainWiring is the exception: it drives the REAL
+canvas dispatch path, because handlers that work when called directly can
+still be dead in a real window (see its docstring).
+Run: PYTHONPATH=. python3 -m unittest tests.test_plot_mesh -v
 """
+import gc
 import os
+import sys
 import tempfile
 import types
 import unittest
+import weakref
+from unittest import mock
 
 import matplotlib
 matplotlib.use("Agg")
 
 import healpy as hp
 import numpy as np
+from matplotlib.backend_bases import MouseEvent, MouseButton
 
+import plot_mesh
 from tests.mesh_fixtures import write_tiny_scrip
 from mesh_view import coarse_tile_index, load_mesh_index
 from plot_mesh import MeshViewer
@@ -113,6 +122,79 @@ class TestMeshViewer(unittest.TestCase):
                              for c in collections),
                          "expected a scatter (PathCollection), not a filled "
                          "PolyCollection, when over max_fill_cells")
+
+
+class TestMainWiring(unittest.TestCase):
+    """main() must leave a viewer whose handlers actually fire.
+
+    Every other test in this file calls `viewer.on_click(...)` directly while
+    holding `viewer` in a local, which keeps it alive and skips the canvas
+    entirely. That combination hid a real bug: main() built the MeshViewer
+    without binding it to a name, and matplotlib's CallbackRegistry stores
+    bound methods as weak references (WeakMethod), so the instance was
+    garbage collected the moment the statement finished and both handlers
+    were silently dropped. The figure survived -- pyplot's Gcf registry holds
+    figures strongly -- so a window appeared, drew correctly, and ignored
+    every click.
+
+    This test therefore does the two things the others don't: it runs main()
+    itself, and it dispatches through the real canvas event path.
+    """
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmpdir.name, "test.nc")
+        write_tiny_scrip(self.path, nside=32, active_fraction=0.3)
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_click_during_show_zooms(self):
+        # Timing matters: a real user clicks WHILE plt.show() is blocking, so
+        # the click is dispatched from inside a stubbed show(). Checking after
+        # main() returns would prove nothing -- show() has ended by then and
+        # the viewer may be collected legitimately.
+        seen = {}
+        real_init = plot_mesh.MeshViewer.__init__
+
+        def spy(viewer_self, *args, **kwargs):
+            # Record the figure/axes but never the viewer itself: holding a
+            # reference here would keep it alive and mask the bug under test.
+            real_init(viewer_self, *args, **kwargs)
+            seen["fig"] = viewer_self.fig
+            seen["ax"] = viewer_self.ax
+            seen["coarse_nside"] = viewer_self.coarse_nside
+            seen["tile"] = int(viewer_self.tile_ids[0])
+            seen["ref"] = weakref.ref(viewer_self)
+
+        def fake_show():
+            gc.collect()                      # force the bug to bite if present
+            seen["alive_during_show"] = seen["ref"]() is not None
+            ax = seen["ax"]
+            seen["title_before"] = ax.get_title()
+            lon, lat = hp.pix2ang(seen["coarse_nside"], seen["tile"],
+                                   nest=True, lonlat=True)
+            lon = (lon + 180.0) % 360.0 - 180.0
+            x, y = ax.transData.transform((lon, lat))
+            MouseEvent("button_press_event", seen["fig"].canvas, x, y,
+                        button=MouseButton.LEFT)._process()
+            seen["title_after"] = ax.get_title()
+
+        argv = ["plot_mesh.py", self.path, "--coarse-nside", "4"]
+        with mock.patch.object(plot_mesh.MeshViewer, "__init__", spy), \
+             mock.patch.object(plot_mesh.plt, "show", fake_show), \
+             mock.patch.object(sys, "argv", argv):
+            plot_mesh.main()
+
+        self.assertTrue(
+            seen["alive_during_show"],
+            "the MeshViewer was garbage collected while the window was still "
+            "up; matplotlib holds its handlers weakly, so the window would "
+            "ignore all input")
+        self.assertNotEqual(
+            seen["title_after"], seen["title_before"],
+            "a real click dispatched through the canvas did not zoom; the "
+            "click handler is not connected to a live viewer")
 
 
 if __name__ == "__main__":

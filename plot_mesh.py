@@ -155,9 +155,17 @@ def main():
                               f"(default: {DEFAULT_MAX_FILL_CELLS:,})")
     args = parser.parse_args()
 
-    MeshViewer(args.nc_path, coarse_nside=args.coarse_nside,
-               nside_override=args.nside, max_fill_cells=args.max_fill_cells)
+    # Keep the viewer bound to a name for as long as the window is up.
+    # matplotlib's CallbackRegistry holds bound methods as weak references,
+    # so an unreferenced MeshViewer is garbage collected immediately and its
+    # click/key handlers are silently dropped -- the figure still draws (pyplot
+    # holds figures strongly) but ignores every event. Do not "clean up" this
+    # apparently unused variable.
+    viewer = MeshViewer(args.nc_path, coarse_nside=args.coarse_nside,
+                        nside_override=args.nside,
+                        max_fill_cells=args.max_fill_cells)
     plt.show()
+    return viewer
 
 
 if __name__ == "__main__":
