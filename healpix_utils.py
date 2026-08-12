@@ -294,15 +294,29 @@ def land_mask(nside, rings=None, buffer_km=0.0, nest=True):
     return mask
 
 
-def draw_coastline(segments=None, jump_factor=10.0, **kwargs):
+def draw_coastline(segments=None, jump_factor=10.0, max_jump_deg=None, **kwargs):
     """Overlay coastline polylines on the active healpy (or plain lon/lat) axes.
 
     Call *after* hp.mollview / hp.gnomview so the current axes' projector is
     used. `segments` is a list of (lon, lat) arrays, read via
     read_shp("coastline") if None. Same trick as draw_boundaries: NaN breaks
     go in *projected* space -- between segments and across antimeridian
-    wrap-arounds (> `jump_factor` x the median segment) -- so everything draws
-    in one plot call.
+    wrap-arounds -- so everything draws in one plot call.
+
+    How a "wrap-around" is recognised depends on the axes:
+
+    `jump_factor` (default) cuts anything longer than that multiple of the
+    MEDIAN link. That is right for a projection, where the map coordinates of
+    two neighbouring points can legitimately land on opposite edges, and the
+    scale of a "huge" jump is only knowable relative to the rest.
+
+    `max_jump_deg`, when given, cuts on an ABSOLUTE lon/lat distance instead
+    and ignores `jump_factor`. Use it on plain unprojected axes, where the
+    relative rule misfires badly: Natural Earth's coastline has a median link
+    of 0.018 deg and a maximum of 0.50 deg, so `10 x median` (~0.18 deg) sits
+    inside the normal spread and deletes ~8,000 real links. That damage is
+    sub-pixel on a whole-world plot but obvious once zoomed in. Pass 180.0 to
+    cut only a genuine antimeridian wrap.
     """
     if segments is None:
         segments = read_shp("coastline")
@@ -327,8 +341,10 @@ def draw_coastline(segments=None, jump_factor=10.0, **kwargs):
 
     # cut wrap-around segments (and any other huge jumps) by inserting a NaN
     seg = np.hypot(np.diff(x), np.diff(y))
+    threshold = (max_jump_deg if max_jump_deg is not None
+                 else np.nanmedian(seg) * jump_factor)
     with np.errstate(invalid="ignore"):
-        big = np.flatnonzero(seg > np.nanmedian(seg) * jump_factor) + 1
+        big = np.flatnonzero(seg > threshold) + 1
     x = np.insert(x, big, np.nan)
     y = np.insert(y, big, np.nan)
 
@@ -413,6 +429,9 @@ def write_scrip(nside, mask, filename, nest=True, description="", author="",
             ds.description = description
         if author:
             ds.author = author
+        ds.nside = nside          # lets readers (e.g. plot_mesh.py) turn
+                                   # healpix_id back into a quadtree without
+                                   # already knowing the mesh resolution
 
         ds.createDimension("grid_size",    n)
         ds.createDimension("grid_corners", 4)
