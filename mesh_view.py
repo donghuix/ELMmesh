@@ -15,6 +15,7 @@ handful of np.searchsorted calls instead of scanning the whole mesh.
 import numpy as np
 import healpy as hp
 import netCDF4 as nc
+from healpix_utils import cell_vertices
 
 
 def load_mesh_index(nc_path, nside_override=None):
@@ -95,11 +96,48 @@ def unwrap_cell_lon(corner_lon, corner_lat):
     return out
 
 
+def wrap_lon(lon):
+    """Convert healpy's [0, 360) longitudes to the [-180, 180) the viewer plots.
+
+    healpy -- and so cell_vertices(), and so the grid_corner_lon values
+    write_scrip() puts in the file -- reports longitude in [0, 360). The
+    viewer's overview axes run -180 to 180, where raw [0, 360) values would
+    put every tile east of the prime meridian off-screen. Matches the same
+    wrap healpix_utils.land_mask() applies to cell centers.
+    """
+    return (lon + 180.0) % 360.0 - 180.0
+
+
 def cell_polygons(corner_lon, corner_lat):
     """(N, 4) lon/lat corner arrays -> list of (4, 2) vertex arrays, one per
     cell, ready for matplotlib.collections.PolyCollection. Longitudes are
-    unwrapped per-cell first (see unwrap_cell_lon) so antimeridian-straddling
-    cells don't draw as a polygon spanning the whole map.
+    wrapped to [-180, 180) and unwrapped per-cell first (see wrap_lon /
+    unwrap_cell_lon) so antimeridian-straddling cells don't draw as a polygon
+    spanning the whole map.
     """
-    lon = unwrap_cell_lon(corner_lon, corner_lat)
+    lon = unwrap_cell_lon(wrap_lon(corner_lon), corner_lat)
     return list(np.stack([lon, corner_lat], axis=-1))
+
+
+def coarse_tile_outline_lines(coarse_nside, tile_ids):
+    """Boundary polylines for the given coarse HEALPix tile ids, ready for
+    one ax.plot() call on plain (unprojected) lon/lat axes.
+
+    Analogous to healpix_utils.draw_boundaries(), but for plain axes instead
+    of an active healpy projection: corners come straight from
+    cell_vertices() in lon/lat degrees, no map-projection step needed.
+    Longitudes are wrapped to [-180, 180) and then unwrapped per-cell (see
+    wrap_lon / unwrap_cell_lon, in that order -- the unwrap has to run last
+    so it can pull a tile straddling the new +/-180 seam back together), so
+    a tile at the seam draws as a small local polygon instead of a line
+    straight across the map. Because each tile's points are already
+    NaN-separated from the next by construction, no additional "big jump"
+    detection (unlike draw_boundaries, which works in projected map
+    coordinates) is needed.
+    """
+    lon, lat = cell_vertices(coarse_nside, pixels=tile_ids, nest=True, lonlat=True)
+    lon = unwrap_cell_lon(wrap_lon(lon), lat)
+    nan = np.full((len(tile_ids), 1), np.nan)
+    x = np.concatenate([lon, lon[:, :1], nan], axis=1).ravel()
+    y = np.concatenate([lat, lat[:, :1], nan], axis=1).ravel()
+    return x, y

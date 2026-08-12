@@ -6,9 +6,10 @@ import tempfile
 import unittest
 
 import numpy as np
+import healpy as hp
 
 from tests.mesh_fixtures import write_tiny_scrip
-from mesh_view import load_mesh_index, coarse_tile_index, unwrap_cell_lon, cell_polygons
+from mesh_view import load_mesh_index, coarse_tile_index, unwrap_cell_lon, cell_polygons, coarse_tile_outline_lines
 
 
 class TestLoadMeshIndex(unittest.TestCase):
@@ -126,6 +127,56 @@ class TestCellPolygons(unittest.TestCase):
             self.assertEqual(p.shape, (4, 2))
         np.testing.assert_allclose(polys[0][:, 0], corner_lon[0])
         np.testing.assert_allclose(polys[0][:, 1], corner_lat[0])
+
+
+class TestCoarseTileOutlineLines(unittest.TestCase):
+
+    def test_one_closed_nan_separated_polygon_per_tile(self):
+        nside = 8
+        tile_ids = np.array([5, 100])
+        x, y = coarse_tile_outline_lines(nside, tile_ids)
+
+        # 4 corners + repeated first corner + 1 NaN, per tile
+        self.assertEqual(len(x), 6 * len(tile_ids))
+        self.assertEqual(len(y), len(x))
+        self.assertTrue(np.isnan(x[5]) and np.isnan(y[5]))
+        self.assertTrue(np.isnan(x[11]) and np.isnan(y[11]))
+        # first and 5th (repeated) point of each polygon must match
+        self.assertEqual(x[0], x[4])
+        self.assertEqual(y[0], y[4])
+
+    def test_no_tile_of_a_real_mesh_spans_the_map(self):
+        # Sweeps EVERY tile rather than guessing one by longitude: at
+        # nside=16, 63 tiles genuinely straddle the +/-180 seam (raw span
+        # ~350 deg) and 8 touch a pole. A HEALPix tile never legitimately
+        # exceeds a 90 deg wedge, so anything wider is an unwrapping bug.
+        nside = 16
+        tile_ids = np.arange(hp.nside2npix(nside))
+
+        x, y = coarse_tile_outline_lines(nside, tile_ids)
+
+        # 6 points per tile: 4 corners + repeat of the first + a NaN break
+        per_tile = x.reshape(len(tile_ids), 6)[:, :5]
+        span = np.nanmax(per_tile, axis=1) - np.nanmin(per_tile, axis=1)
+        self.assertLessEqual(
+            span.max(), 90.0 + 1e-6,
+            f"tile {int(np.argmax(span))} spans {span.max():.1f} deg; a "
+            "HEALPix tile never exceeds a 90 deg wedge")
+
+    def test_uses_minus180_to_180_convention(self):
+        # healpy returns longitude in [0, 360); the overview axes are
+        # xlim(-180, 180), so without normalizing, ~half of all tiles draw
+        # off-screen (measured: 49% at nside=16 -- half the world blank).
+        nside = 16
+        tile_ids = np.arange(hp.nside2npix(nside))
+
+        x, _ = coarse_tile_outline_lines(nside, tile_ids)
+
+        centers = np.nanmean(x.reshape(len(tile_ids), 6)[:, :4], axis=1)
+        self.assertLessEqual(centers.max(), 180.0,
+                              "tile centers must be in [-180, 180], not "
+                              "healpy's raw [0, 360)")
+        self.assertGreaterEqual(centers.min(), -180.0)
 
 
 if __name__ == "__main__":
