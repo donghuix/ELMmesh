@@ -7,9 +7,10 @@ import unittest
 
 import numpy as np
 import healpy as hp
+import netCDF4 as nc
 
 from tests.mesh_fixtures import write_tiny_scrip
-from mesh_view import load_mesh_index, coarse_tile_index, unwrap_cell_lon, cell_polygons, coarse_tile_outline_lines
+from mesh_view import load_mesh_index, coarse_tile_index, unwrap_cell_lon, cell_polygons, coarse_tile_outline_lines, read_cell_corners, read_cell_centers
 
 
 class TestLoadMeshIndex(unittest.TestCase):
@@ -32,7 +33,6 @@ class TestLoadMeshIndex(unittest.TestCase):
             path = os.path.join(tmp, "test.nc")
             write_tiny_scrip(path, nside=8)
             # simulate a file written before the Task 1 fix
-            import netCDF4 as nc
             with nc.Dataset(path, "a") as ds:
                 del ds.nside
 
@@ -44,7 +44,6 @@ class TestLoadMeshIndex(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "test.nc")
             write_tiny_scrip(path, nside=8)
-            import netCDF4 as nc
             with nc.Dataset(path, "a") as ds:
                 del ds.nside
 
@@ -177,6 +176,35 @@ class TestCoarseTileOutlineLines(unittest.TestCase):
                               "tile centers must be in [-180, 180], not "
                               "healpy's raw [0, 360)")
         self.assertGreaterEqual(centers.min(), -180.0)
+
+
+class TestReadCellSlices(unittest.TestCase):
+
+    def test_corners_match_a_direct_full_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "test.nc")
+            write_tiny_scrip(path, nside=8)
+
+            with nc.Dataset(path) as ds:
+                full_lon = np.asarray(ds.variables["grid_corner_lon"][:])
+                full_lat = np.asarray(ds.variables["grid_corner_lat"][:])
+
+            lon, lat = read_cell_corners(path, 2, 5)
+            np.testing.assert_allclose(lon, full_lon[2:5])
+            np.testing.assert_allclose(lat, full_lat[2:5])
+
+    def test_centers_match_a_direct_full_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "test.nc")
+            write_tiny_scrip(path, nside=8)
+
+            with nc.Dataset(path) as ds:
+                full_lon = np.asarray(ds.variables["grid_center_lon"][:])
+                full_lat = np.asarray(ds.variables["grid_center_lat"][:])
+
+            lon, lat = read_cell_centers(path, 2, 5)
+            np.testing.assert_allclose(lon, full_lon[2:5])
+            np.testing.assert_allclose(lat, full_lat[2:5])
 
 
 if __name__ == "__main__":

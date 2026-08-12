@@ -141,3 +141,24 @@ def coarse_tile_outline_lines(coarse_nside, tile_ids):
     x = np.concatenate([lon, lon[:, :1], nan], axis=1).ravel()
     y = np.concatenate([lat, lat[:, :1], nan], axis=1).ravel()
     return x, y
+
+
+def read_cell_corners(nc_path, row_start, row_end):
+    """Read grid_corner_lon/grid_corner_lat for file rows [row_start,
+    row_end) -- a single contiguous NetCDF slice, never the whole mesh.
+    """
+    with nc.Dataset(nc_path) as ds:
+        lon = np.asarray(ds.variables["grid_corner_lon"][row_start:row_end, :])
+        lat = np.asarray(ds.variables["grid_corner_lat"][row_start:row_end, :])
+    return lon, lat
+
+
+def read_cell_centers(nc_path, row_start, row_end):
+    """Read grid_center_lon/grid_center_lat for file rows [row_start,
+    row_end) -- lighter than read_cell_corners, used for the huge-tile
+    scatter fallback (see plot_mesh.py).
+    """
+    with nc.Dataset(nc_path) as ds:
+        lon = np.asarray(ds.variables["grid_center_lon"][row_start:row_end])
+        lat = np.asarray(ds.variables["grid_center_lat"][row_start:row_end])
+    return lon, lat
