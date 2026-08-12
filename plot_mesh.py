@@ -11,6 +11,7 @@ Usage:
 import argparse
 
 import healpy as hp
+import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.collections import PolyCollection
 
@@ -20,7 +21,10 @@ import mesh_view
 LAND_COLOR = "seagreen"
 COASTLINE_COLOR = "k"          # neutral reference layer; must not compete
 COASTLINE_LW = 0.4             # with the mesh, which is the actual subject
-DEFAULT_COARSE_NSIDE = 16
+TILE_EDGE_COLOR = "0.4"        # same grey in both views, so a tile outline
+OVERVIEW_EDGE_LW = 0.5         # reads as the same thing after zooming in;
+ZOOM_EDGE_LW = 1.2             # dashed when zoomed to separate it from the
+DEFAULT_COARSE_NSIDE = 16      # solid black coastline
 DEFAULT_MAX_FILL_CELLS = 300_000
 
 
@@ -114,7 +118,7 @@ class MeshViewer:
         # Crisp outlines on top of the shading.
         x, y = mesh_view.coarse_tile_outline_lines(self.coarse_nside,
                                                      self.tile_ids)
-        self.ax.plot(x, y, "-", color="0.4", lw=0.5)
+        self.ax.plot(x, y, "-", color=TILE_EDGE_COLOR, lw=OVERVIEW_EDGE_LW)
         self._draw_coastline()
         self.ax.set_xlim(-180, 180)
         self.ax.set_ylim(-90, 90)
@@ -155,15 +159,21 @@ class MeshViewer:
 
         self._draw_coastline()
 
-        tile_lon, tile_lat = cell_vertices(self.coarse_nside,
-                                            pixels=[tile_id], nest=True,
-                                            lonlat=True)
-        tile_lon = mesh_view.unwrap_cell_lon(
-            mesh_view.wrap_lon(tile_lon), tile_lat)
-        pad_lon = (tile_lon.max() - tile_lon.min()) * 0.05 + 0.01
-        pad_lat = (tile_lat.max() - tile_lat.min()) * 0.05 + 0.01
-        self.ax.set_xlim(tile_lon.min() - pad_lon, tile_lon.max() + pad_lon)
-        self.ax.set_ylim(tile_lat.min() - pad_lat, tile_lat.max() + pad_lat)
+        # Frame the tile being shown, and derive the axis limits from that
+        # same outline so the two can't drift apart. Dashed to read as the
+        # tile boundary rather than another coastline. coarse_tile_outline_lines
+        # applies the wrap/unwrap normalisation internally, so this matches
+        # exactly what the overview drew for this tile.
+        edge_x, edge_y = mesh_view.coarse_tile_outline_lines(self.coarse_nside,
+                                                               [tile_id])
+        self.ax.plot(edge_x, edge_y, "--", color=TILE_EDGE_COLOR,
+                      lw=ZOOM_EDGE_LW)
+        lon_lo, lon_hi = np.nanmin(edge_x), np.nanmax(edge_x)
+        lat_lo, lat_hi = np.nanmin(edge_y), np.nanmax(edge_y)
+        pad_lon = (lon_hi - lon_lo) * 0.05 + 0.01
+        pad_lat = (lat_hi - lat_lo) * 0.05 + 0.01
+        self.ax.set_xlim(lon_lo - pad_lon, lon_hi + pad_lon)
+        self.ax.set_ylim(lat_lo - pad_lat, lat_hi + pad_lat)
         self.ax.set_xlabel("longitude [deg]")
         self.ax.set_ylabel("latitude [deg]")
         self.state = "zoom"

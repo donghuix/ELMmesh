@@ -174,6 +174,53 @@ class TestCoastlineOverlay(unittest.TestCase):
         self.assertEqual(viewer.state, "zoom")
 
 
+class TestZoomTileBoundary(unittest.TestCase):
+    """The zoomed view frames the tile it is showing."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmpdir.name, "test.nc")
+        write_tiny_scrip(self.path, nside=32, active_fraction=0.3)
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    @staticmethod
+    def _edge_lines(ax):
+        return [ln for ln in ax.lines
+                if ln.get_color() == plot_mesh.TILE_EDGE_COLOR]
+
+    def test_zoom_draws_the_tile_boundary(self):
+        viewer = MeshViewer(self.path, coarse_nside=4)
+        viewer.draw_zoom(int(viewer.tile_ids[0]), 0)
+        self.assertEqual(len(self._edge_lines(viewer.ax)), 1)
+
+    def test_boundary_matches_the_axis_limits(self):
+        # The frame must enclose exactly what the view shows: limits are
+        # derived from the same outline that gets drawn, so a future change
+        # to one can't silently drift from the other.
+        viewer = MeshViewer(self.path, coarse_nside=4)
+        viewer.draw_zoom(int(viewer.tile_ids[0]), 0)
+
+        line = self._edge_lines(viewer.ax)[0]
+        x = np.asarray(line.get_xdata(), dtype=float)
+        y = np.asarray(line.get_ydata(), dtype=float)
+        x0, x1 = viewer.ax.get_xlim()
+        y0, y1 = viewer.ax.get_ylim()
+
+        self.assertGreaterEqual(np.nanmin(x), x0)
+        self.assertLessEqual(np.nanmax(x), x1)
+        self.assertGreaterEqual(np.nanmin(y), y0)
+        self.assertLessEqual(np.nanmax(y), y1)
+
+    def test_boundary_redrawn_after_going_back_and_zooming_again(self):
+        viewer = MeshViewer(self.path, coarse_nside=4)
+        viewer.draw_zoom(int(viewer.tile_ids[0]), 0)
+        viewer.draw_overview()
+        viewer.draw_zoom(int(viewer.tile_ids[0]), 0)
+        self.assertEqual(len(self._edge_lines(viewer.ax)), 1)
+
+
 class TestMainWiring(unittest.TestCase):
     """main() must leave a viewer whose handlers actually fire.
 
