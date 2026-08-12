@@ -14,10 +14,12 @@ import healpy as hp
 import matplotlib.pyplot as plt
 from matplotlib.collections import PolyCollection
 
-from healpix_utils import cell_vertices
+from healpix_utils import cell_vertices, draw_coastline, read_shp
 import mesh_view
 
 LAND_COLOR = "seagreen"
+COASTLINE_COLOR = "k"          # neutral reference layer; must not compete
+COASTLINE_LW = 0.4             # with the mesh, which is the actual subject
 DEFAULT_COARSE_NSIDE = 16
 DEFAULT_MAX_FILL_CELLS = 300_000
 
@@ -47,12 +49,48 @@ class MeshViewer:
                 f"own nside {self.mesh_nside}; pass a smaller --coarse-nside")
         self.tile_ids, self.row_start, self.row_end = mesh_view.coarse_tile_index(
             self.healpix_id, self.mesh_nside, self.coarse_nside)
+        self.coastline = self._load_coastline()
 
         self.fig, self.ax = plt.subplots(figsize=(12, 6))
         self.fig.canvas.mpl_connect("button_press_event", self.on_click)
         self.fig.canvas.mpl_connect("key_press_event", self.on_key)
         self.state = "overview"
         self.draw_overview()
+
+    @staticmethod
+    def _load_coastline():
+        """Natural Earth coastline segments, or None if unavailable.
+
+        Read once per viewer and reused by both views. The coastline is a
+        geographic reference layer, not the subject, so a failed download
+        (no cached data/ directory and no network) degrades to drawing the
+        mesh without it rather than refusing to open the file at all.
+        """
+        try:
+            return read_shp("coastline")
+        except Exception as e:                    # download / parse failure
+            print(f"  note: coastline unavailable ({e}); drawing mesh only")
+            return None
+
+    def _draw_coastline(self):
+        """Overlay the coastline on the current axes, if it loaded.
+
+        Called last by both views so it sits on top of the mesh fill, and
+        called on every redraw because ax.clear() removes all artists.
+
+        The full global segment list is passed in both views rather than
+        pre-clipping to the zoomed extent: matplotlib clips to the axes
+        anyway, and draw_coastline's jump detection is median-based, so
+        feeding it a subset would shift that threshold and could render the
+        same coastline differently between the two views.
+        """
+        if self.coastline is None:
+            return
+        # draw_coastline() targets plt.gca(); make sure that's OUR axes, not
+        # whichever figure pyplot happens to consider current.
+        plt.sca(self.ax)
+        draw_coastline(self.coastline, color=COASTLINE_COLOR,
+                        lw=COASTLINE_LW)
 
     def draw_overview(self):
         self.ax.clear()
@@ -71,6 +109,7 @@ class MeshViewer:
         x, y = mesh_view.coarse_tile_outline_lines(self.coarse_nside,
                                                      self.tile_ids)
         self.ax.plot(x, y, "-", color="0.4", lw=0.5)
+        self._draw_coastline()
         self.ax.set_xlim(-180, 180)
         self.ax.set_ylim(-90, 90)
         self.ax.set_xlabel("longitude [deg]")
@@ -107,6 +146,8 @@ class MeshViewer:
             self.ax.add_collection(
                 PolyCollection(polys, facecolor=LAND_COLOR, edgecolor="none"))
             self.ax.set_title(f"tile {tile_id}: {n:,} cells")
+
+        self._draw_coastline()
 
         tile_lon, tile_lat = cell_vertices(self.coarse_nside,
                                             pixels=[tile_id], nest=True,

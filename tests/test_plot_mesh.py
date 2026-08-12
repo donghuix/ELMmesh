@@ -124,6 +124,56 @@ class TestMeshViewer(unittest.TestCase):
                          "PolyCollection, when over max_fill_cells")
 
 
+class TestCoastlineOverlay(unittest.TestCase):
+    """Both views draw a coastline for geographic reference."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmpdir.name, "test.nc")
+        write_tiny_scrip(self.path, nside=32, active_fraction=0.3)
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    @staticmethod
+    def _coastline_lines(ax):
+        # The coastline is one Line2D carrying every segment, NaN-separated.
+        # The overview's tile outlines are drawn the same way, so identify the
+        # coastline by its own color rather than by counting lines.
+        return [ln for ln in ax.lines
+                if ln.get_color() == plot_mesh.COASTLINE_COLOR]
+
+    def test_overview_draws_coastline(self):
+        viewer = MeshViewer(self.path, coarse_nside=4)
+        self.assertEqual(len(self._coastline_lines(viewer.ax)), 1)
+
+    def test_zoom_draws_coastline(self):
+        viewer = MeshViewer(self.path, coarse_nside=4)
+        viewer.draw_zoom(int(viewer.tile_ids[0]), 0)
+        self.assertEqual(len(self._coastline_lines(viewer.ax)), 1)
+
+    def test_coastline_redrawn_after_zoom_and_back(self):
+        # ax.clear() wipes every artist, so each redraw must re-add it;
+        # a coastline drawn only once in __init__ would vanish here.
+        viewer = MeshViewer(self.path, coarse_nside=4)
+        viewer.draw_zoom(int(viewer.tile_ids[0]), 0)
+        viewer.draw_overview()
+        self.assertEqual(len(self._coastline_lines(viewer.ax)), 1)
+
+    def test_missing_coastline_data_is_not_fatal(self):
+        # The coastline is a reference layer, not the subject: if the Natural
+        # Earth download is unavailable (no data/ dir and no network) the
+        # viewer must still show the mesh rather than refuse to open.
+        with mock.patch.object(plot_mesh, "read_shp",
+                                side_effect=RuntimeError("no network")):
+            viewer = MeshViewer(self.path, coarse_nside=4)
+        self.assertIsNone(viewer.coastline)
+        self.assertEqual(self._coastline_lines(viewer.ax), [])
+        self.assertEqual(viewer.state, "overview")
+        viewer.draw_zoom(int(viewer.tile_ids[0]), 0)   # must not raise
+        self.assertEqual(viewer.state, "zoom")
+
+
 class TestMainWiring(unittest.TestCase):
     """main() must leave a viewer whose handlers actually fire.
 

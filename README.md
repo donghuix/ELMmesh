@@ -63,6 +63,12 @@ Click a tile to zoom in; press `b` or `Esc` to go back to the overview.
 Tiles are read as a contiguous slice of the file (via HEALPix NESTED
 ordering), so zooming in never loads the rest of the mesh.
 
+Both views overlay the Natural Earth coastline for geographic reference —
+in the zoomed view this makes the coastal buffer visible directly, as mask
+cells extending offshore from the shoreline. If the coastline data is
+missing and can't be downloaded, the viewer says so and draws the mesh
+without it.
+
 ### High-resolution meshes
 
 `write_scrip` **streams** cell centers/corners to disk in chunks (`chunk=2,000,000` cells per pass by default) instead of building every cell's geometry up front. The full-resolution `(n, 3, 4)` corner arrays are never all in memory at once, so peak RAM stays roughly constant regardless of mesh size. This is what makes fine meshes feasible: `--target-km 1` (Nside 4096, ~200 M cells, ~69 M active) previously exhausted memory and was OOM-killed during the NetCDF write. The chunked write does **not** change the file — the output is byte-for-byte identical to a single-pass write.
