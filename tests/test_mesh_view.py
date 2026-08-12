@@ -8,7 +8,7 @@ import unittest
 import numpy as np
 
 from tests.mesh_fixtures import write_tiny_scrip
-from mesh_view import load_mesh_index, coarse_tile_index
+from mesh_view import load_mesh_index, coarse_tile_index, unwrap_cell_lon, cell_polygons
 
 
 class TestLoadMeshIndex(unittest.TestCase):
@@ -76,6 +76,56 @@ class TestCoarseTileIndex(unittest.TestCase):
             healpix_id, mesh_nside=8, coarse_nside=2)
         self.assertEqual(len(tile_ids), 1)
         self.assertEqual(tile_ids[0], 0)
+
+
+class TestUnwrapCellLon(unittest.TestCase):
+
+    def test_leaves_normal_cell_unchanged(self):
+        corner_lon = np.array([[10.0, 11.0, 11.0, 10.0]])
+        corner_lat = np.array([[0.0, 0.0, 1.0, 1.0]])
+        out = unwrap_cell_lon(corner_lon, corner_lat)
+        np.testing.assert_allclose(out, corner_lon)
+
+    def test_unwraps_antimeridian_straddling_cell(self):
+        # a cell whose corners are actually contiguous around +/-180
+        corner_lon = np.array([[179.0, -179.0, -179.0, 179.0]])
+        corner_lat = np.array([[0.0, 0.0, 1.0, 1.0]])
+        out = unwrap_cell_lon(corner_lon, corner_lat)
+        # after unwrapping, max-min span should shrink from ~358 to ~2
+        self.assertLess(out.max() - out.min(), 10.0)
+
+    def test_every_real_healpix_cell_stays_local(self):
+        # The whole point of unwrapping: no cell may look like it spans the
+        # map. Runs over EVERY cell of a real nside=16 mesh (3072 cells,
+        # including the 8 that touch a pole, where healpy assigns the polar
+        # corner an arbitrary longitude). A polar HEALPix cell legitimately
+        # covers a 90 deg longitude wedge converging at the pole, so 90 deg
+        # is the true maximum -- anything wider is an unwrapping artifact.
+        from healpix_utils import cell_vertices
+        lon, lat = cell_vertices(16, nest=True, lonlat=True)
+
+        out = unwrap_cell_lon(lon, lat)
+
+        span = out.max(axis=1) - out.min(axis=1)
+        self.assertLessEqual(
+            span.max(), 90.0 + 1e-6,
+            f"cell {int(np.argmax(span))} spans {span.max():.1f} deg after "
+            "unwrapping; a HEALPix cell never exceeds a 90 deg wedge")
+
+
+class TestCellPolygons(unittest.TestCase):
+
+    def test_returns_one_4x2_array_per_cell(self):
+        corner_lon = np.array([[10.0, 11.0, 11.0, 10.0],
+                                [20.0, 21.0, 21.0, 20.0]])
+        corner_lat = np.array([[0.0, 0.0, 1.0, 1.0],
+                                [5.0, 5.0, 6.0, 6.0]])
+        polys = cell_polygons(corner_lon, corner_lat)
+        self.assertEqual(len(polys), 2)
+        for p in polys:
+            self.assertEqual(p.shape, (4, 2))
+        np.testing.assert_allclose(polys[0][:, 0], corner_lon[0])
+        np.testing.assert_allclose(polys[0][:, 1], corner_lat[0])
 
 
 if __name__ == "__main__":

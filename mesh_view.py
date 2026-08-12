@@ -58,3 +58,48 @@ def coarse_tile_index(healpix_id, mesh_nside, coarse_nside):
     counts = np.diff(idx)
     nonempty = np.flatnonzero(counts)
     return nonempty, idx[nonempty], idx[nonempty + 1]
+
+
+def unwrap_cell_lon(corner_lon, corner_lat):
+    """Shift each cell's own corner longitudes to be contiguous, per cell.
+
+    `corner_lon`, `corner_lat`: (N, 4) degrees. A cell that doesn't straddle
+    the antimeridian is unaffected; one that does (e.g. corners at 179 deg
+    and -179 deg -- 2 deg apart on the sphere but ~358 deg apart as raw
+    numbers) gets one side shifted by +/-360 so it plots as a small local
+    polygon instead of one spanning the whole map. Output values may fall
+    outside [-180, 180], which is fine for local plotting.
+
+    Two subtleties drive the implementation:
+
+    * The reference longitude must be a point actually ON the cell. The
+      cell's raw mean is not: for an antimeridian-straddling cell the mean
+      of 179 and -179 is 0 -- the opposite side of the globe -- leaving
+      every corner less than 180 deg away, so nothing shifts and the bug is
+      silent. We use the corner furthest from a pole instead.
+    * At a pole, longitude is undefined, and healpy hands back an arbitrary
+      value (0/90/180/270) for a cell's polar corner that can sit far from
+      the rest of the cell. Each of the 8 pole-touching cells in any mesh
+      would otherwise draw a spurious spike across the map. We place such a
+      corner midway between its two neighbours, closing the wedge cleanly.
+    """
+    ref_idx = np.argmin(np.abs(corner_lat), axis=1)          # furthest from a pole
+    ref = np.take_along_axis(corner_lon, ref_idx[:, None], axis=1)
+    out = corner_lon + 360.0 * np.round((ref - corner_lon) / 360.0)
+
+    polar = np.abs(np.abs(corner_lat) - 90.0) < 1e-9         # longitude undefined here
+    if polar.any():
+        prev_lon = np.roll(out, 1, axis=1)
+        next_lon = np.roll(out, -1, axis=1)
+        out = np.where(polar, 0.5 * (prev_lon + next_lon), out)
+    return out
+
+
+def cell_polygons(corner_lon, corner_lat):
+    """(N, 4) lon/lat corner arrays -> list of (4, 2) vertex arrays, one per
+    cell, ready for matplotlib.collections.PolyCollection. Longitudes are
+    unwrapped per-cell first (see unwrap_cell_lon) so antimeridian-straddling
+    cells don't draw as a polygon spanning the whole map.
+    """
+    lon = unwrap_cell_lon(corner_lon, corner_lat)
+    return list(np.stack([lon, corner_lat], axis=-1))
